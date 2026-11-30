@@ -53,7 +53,7 @@ BRIEFING_VERSION = 'rule_briefing_v1'
 # One place for the SQL that turns an item into a card, so the feed, the
 # ticker, stories and the briefing can never disagree about an item.
 ITEM_SQL = '''
-SELECT n.item_id, n.title, COALESCE(n.summary_text, n.summary) AS summary, n.summary_available,
+SELECT n.item_id, n.title, n.summary AS summary, n.summary_available,
   n.content_language, n.canonical_url, n.published_at, COALESCE(n.fetched_at, n.collected_at) AS fetched_at,
   n.provenance_status, n.source_id,
   COALESCE(NULLIF(s.display_name, ''), s.hostname) AS source_name, s.hostname, s.source_type,
@@ -189,7 +189,7 @@ def feed_query(*, q=None, source_id=None, category=None, topic=None, window='all
                lang=None, importance=None, translation=None, has_image=None, sort='newest', limit=30, offset=0):
     where, args = [], {'taxv': TAXV}
     if q:
-        where.append("(n.title ILIKE %(q)s OR COALESCE(n.summary_text, n.summary, '') ILIKE %(q)s OR tt.text ILIKE %(q)s)")
+        where.append("(n.title ILIKE %(q)s OR COALESCE(n.summary, '') ILIKE %(q)s OR tt.text ILIKE %(q)s)")
         args['q'] = f'%{q[:200]}%'
     if source_id:
         where.append('n.source_id = %(source_id)s'); args['source_id'] = source_id
@@ -238,7 +238,7 @@ def reclassify_missing():
     """Assign taxonomy v3 to every item without a v3 row. Human-locked rows
     are never touched; changed assignments are captured by the history
     trigger, so reclassification never loses the previous state."""
-    todo = rows('''SELECT n.item_id, n.title, COALESCE(cn.original_text, n.summary_text, n.summary, '') AS body
+    todo = rows('''SELECT n.item_id, n.title, COALESCE(cn.original_text, n.summary, '') AS body
         FROM news_items n LEFT JOIN news_item_content cn USING (item_id)
         LEFT JOIN item_topic_assignments a ON a.item_id = n.item_id AND a.taxonomy_version = %(v)s
         WHERE a.item_id IS NULL''', {'v': TAXV})
@@ -261,7 +261,7 @@ def recluster():
     Event ids derive from the sorted member set; events of other methods
     (the v1 pilot) are left untouched."""
     data = rows('''SELECT n.item_id, n.title, n.published_at, n.source_id, a.category_id,
-        COALESCE(n.summary_text, n.summary, '') AS text FROM news_items n
+        COALESCE(n.summary, '') AS text FROM news_items n
         LEFT JOIN item_topic_assignments a ON a.item_id = n.item_id AND a.taxonomy_version = %(v)s''', {'v': TAXV})
     items = [cl2.Item(r['item_id'], r['title'], r['published_at'], r['source_id'], r['category_id'], r['text'])
              for r in data]
@@ -491,7 +491,7 @@ def build_briefing():
         WHERE NOT EXISTS (SELECT 1 FROM news_items n WHERE n.source_id=s.source_id AND {TS} >= now()-interval '24 hours')
         ORDER BY 2''')
     gaps = one(f'''SELECT count(*) FILTER (WHERE COALESCE(tt.status,'pending') <> 'available') AS untranslated,
-        count(*) FILTER (WHERE n.summary_available IS FALSE OR COALESCE(n.summary_text,n.summary,'') = '') AS no_summary,
+        count(*) FILTER (WHERE n.summary_available IS FALSE OR COALESCE(n.summary,'') = '') AS no_summary,
         count(*) FILTER (WHERE a.category_id = 'other') AS other_n, count(*) AS total
         FROM news_items n LEFT JOIN news_item_translations tt ON tt.item_id=n.item_id AND tt.field='title' AND tt.target_language='fa'
         LEFT JOIN item_topic_assignments a ON a.item_id=n.item_id AND a.taxonomy_version=%(taxv)s
@@ -543,7 +543,7 @@ def latest_briefing(date=None):
 def weak_signals(limit=20):
     """Capitalised names that appear in >= 2 items in the last 7 days and in
     none of the 30 days before. Descriptive novelty, not a prediction."""
-    data = rows(f'''SELECT n.item_id, n.title, n.source_id, {TS} AS ts, COALESCE(n.summary_text, n.summary, '') AS text
+    data = rows(f'''SELECT n.item_id, n.title, n.source_id, {TS} AS ts, COALESCE(n.summary, '') AS text
         FROM news_items n WHERE {TS} >= now() - interval '37 days' AND {TS} <= now()''')
     now = datetime.now(timezone.utc)
     recent, prior = {}, set()
@@ -873,7 +873,8 @@ def register_experience(app):
             d['language_provenance'] = 'feed_declared' if d['language'] else 'not_declared'
             d['channels'] = {'rss': 'active' if d['enabled_for_scheduler'] else 'inactive',
                              'html': 'not_configured', 'x': 'not_configured'}
-            d['freshness_minutes'] = int((datetime.now(timezone.utc) - d['last_received']).total_seconds() / 60) if d['last_received'] else None
+            _ref_ts = d['last_published'] or d['last_received']
+            d['freshness_minutes'] = int((datetime.now(timezone.utc) - _ref_ts).total_seconds() / 60) if _ref_ts else None
         fields = ['has_official_name', 'hostname', 'source_type', 'language', 'feed_url', 'canonical_url']
         filled = sum(1 for d in data for f in fields if d.get(f)) + 0
         return {'sources': data, 'total': len(data),

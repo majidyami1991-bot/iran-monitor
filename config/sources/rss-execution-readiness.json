@@ -197,7 +197,7 @@
   {
     "source_id": "94221941-1522-50c8-8d7f-d643562bc792",
     "hostname": "armyrecognition.com",
-    "verified_feed_url": "https://www.armyrecognition.com/index.php?option=com_content&view=category&id=97&format=feed&type=rss",
+    "verified_feed_url": "https://www.armyrecognition.com/news/army-news?format=feed&type=rss",
     "feed_type": "RSS",
     "evidence_reference": "sites.docx active onboarded",
     "validation_status": "verified",
@@ -210,8 +210,8 @@
   {
     "source_id": "63f8c4c8-70d9-557b-9ebd-6e3893bb827b",
     "hostname": "csis.org",
-    "verified_feed_url": "https://www.csis.org/rss.xml",
-    "feed_type": "RSS",
+    "verified_feed_url": "https://www.csis.org/sitemap.xml",
+    "feed_type": "SITEMAP",
     "evidence_reference": "sites.docx active onboarded",
     "validation_status": "verified",
     "implementation_tier": "TIER_1_FEED",
@@ -236,8 +236,8 @@
   {
     "source_id": "7a3d79c1-1413-52e0-bead-8d86b749504d",
     "hostname": "thedefensepost.com",
-    "verified_feed_url": "https://www.thedefensepost.com/feed/",
-    "feed_type": "RSS",
+    "verified_feed_url": "https://www.thedefensepost.com/sitemap_index.xml",
+    "feed_type": "SITEMAP",
     "evidence_reference": "sites.docx active onboarded",
     "validation_status": "verified",
     "implementation_tier": "TIER_1_FEED",
@@ -249,8 +249,8 @@
   {
     "source_id": "3b2e730d-4dc4-5d96-b999-0ee61c188f50",
     "hostname": "brookings.edu",
-    "verified_feed_url": "https://www.brookings.edu/feed/",
-    "feed_type": "RSS",
+    "verified_feed_url": "https://www.brookings.edu/sitemap_index.xml",
+    "feed_type": "SITEMAP",
     "evidence_reference": "sites.docx active onboarded",
     "validation_status": "verified",
     "implementation_tier": "TIER_1_FEED",

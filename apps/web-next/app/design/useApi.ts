@@ -12,7 +12,12 @@ function getJson(url: string): Promise<unknown> {
   if (running) return running;
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), TIMEOUT_MS);   // controlled timeout: the caller shows its error state
-  const p = fetch(url, { cache: 'no-store', signal: ctl.signal })
+  const headers: Record<string, string> = {};
+  if (typeof window !== 'undefined') {
+    const token = localStorage.getItem('iran_monitor_auth_token');
+    if (token) headers['x-im-token'] = token;
+  }
+  const p = fetch(url, { cache: 'no-store', signal: ctl.signal, headers })
     .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
     .finally(() => { clearTimeout(timer); inflight.delete(url); });
   inflight.set(url, p);

@@ -21,6 +21,7 @@ export const TYPE_FA: Record<string, string> = { news: 'رسانه خبری', th
 export function health(p: Profile) {
   if (p.consecutive_failures >= 3) return ['خطای پیاپی', 'error'] as const;
   if (p.consecutive_failures > 0) return ['نیازمند توجه', 'warn'] as const;
+  if (p.health_status === 'stale') return ['راکد (بدون خبر تازه)', 'warn'] as const;
   if (!p.last_success_at) return ['اجرا نشده', 'uncertain'] as const;
   return ['سالم', 'ok'] as const;
 }

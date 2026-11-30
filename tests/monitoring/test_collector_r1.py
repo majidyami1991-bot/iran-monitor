@@ -27,7 +27,7 @@ class FakeCursor:
             self.conn.checkpoint_payload=params[8];self.result=None
         elif sql.startswith('SELECT status FROM source_run_results'):
             self.result=(self.conn.source_status,) if self.conn.source_status else None
-        elif sql.startswith('SELECT item_id,title,published_at,summary_text'):
+        elif sql.startswith('SELECT item_id,title,published_at,summary'):
             self.result=self.conn.previous
         elif sql.startswith('INSERT INTO news_items'):
             self.conn.inserted.add(params[0]); self.result=None

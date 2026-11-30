@@ -185,7 +185,9 @@ def register_lab_ops(app):
     from fastapi import HTTPException, Request
 
     @app.get('/api/v1/local-ai/ops')
-    def lab_ops():
+    def lab_ops(request: Request):
+        from auth import require_admin
+        require_admin(request)
         return status()
 
     @app.post('/api/v1/news/{item_id}/translation/request')

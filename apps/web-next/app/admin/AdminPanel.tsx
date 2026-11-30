@@ -4,6 +4,16 @@ import { Shell } from '../design/Shell';
 import { useApi, useNow } from '../design/useApi';
 import { ErrorState, Skeleton, Tag } from '../design/ui';
 import { fmt, fmtDateTime, fmtRelative } from '../design/format';
+import { useAuth } from '../auth/AuthContext';
+
+function adminHeaders(): Record<string, string> {
+  const h: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (typeof window !== 'undefined') {
+    const token = localStorage.getItem('iran_monitor_auth_token');
+    if (token) h['x-im-token'] = token;
+  }
+  return h;
+}
 
 interface AIConfig {
   provider: string;
@@ -149,7 +159,7 @@ function AIControlsSection() {
     try {
       const res = await fetch('/api/v1/admin/ai/config', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: adminHeaders(),
         body: JSON.stringify({
           base_url: baseUrl,
           model_translation: modelTrans,
@@ -174,7 +184,7 @@ function AIControlsSection() {
     try {
       await fetch('/api/v1/admin/ai/config', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: adminHeaders(),
         body: JSON.stringify({ [key]: !current }),
       });
       aiApi.reload();
@@ -189,7 +199,7 @@ function AIControlsSection() {
     try {
       const res = await fetch('/api/v1/admin/ai/test-connection', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: adminHeaders(),
         body: JSON.stringify({ base_url: baseUrl, model: modelTrans }),
       });
       const data = await res.json();
@@ -213,7 +223,7 @@ function AIControlsSection() {
     try {
       const res = await fetch('/api/v1/admin/ai/test-translation', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: adminHeaders(),
         body: JSON.stringify({ text: snippet }),
       });
       const data = await res.json();
@@ -542,9 +552,30 @@ function AIControlsSection() {
 }
 
 export function AdminPanel() {
-  const q = useApi<Ops>('local-ai/ops');
+  const { user } = useAuth();
+  const isAdmin = user?.username === 'admin';
+  const q = useApi<Ops>(isAdmin ? 'local-ai/ops' : null, [isAdmin]);
   const now = useNow(30000);
-  useEffect(() => { const t = setInterval(q.reload, 30000); return () => clearInterval(t); }, [q.reload]);
+  useEffect(() => {
+    if (!isAdmin) return;
+    const t = setInterval(q.reload, 30000);
+    return () => clearInterval(t);
+  }, [q.reload, isAdmin]);
+
+  if (!isAdmin) {
+    return (
+      <Shell title="پنل مدیریت" breadcrumb="پنل مدیریت">
+        <div className="page-head"><div><h1>پنل مدیریت هوش مصنوعی محلی</h1></div></div>
+        <div className="panel" style={{ padding: '24px' }}>
+          <strong>دسترسی محدود به مدیر ارشد (admin)</strong>
+          <p className="muted" style={{ marginTop: '6px' }}>
+            تنها حساب کاربری admin مجاز به مشاهده و تغییر تنظیمات هوش مصنوعی است.
+          </p>
+        </div>
+      </Shell>
+    );
+  }
+
   const d = q.data;
   return (
     <Shell title="پنل مدیریت" breadcrumb="پنل مدیریت">

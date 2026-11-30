@@ -12,6 +12,14 @@ async function forward(req: NextRequest, ctx: { params: Promise<{ path: string[]
   const { path } = await ctx.params;
   const target = `${ORIGIN()}/api/v1/${path.map(encodeURIComponent).join('/')}${req.nextUrl.search}`;
   const headers: Record<string, string> = { accept: 'application/json' };
+  const auth = req.headers.get('authorization');
+  if (auth) headers['authorization'] = auth;
+  const token = req.headers.get('x-im-token');
+  if (token) headers['x-im-token'] = token;
+  const ua = req.headers.get('user-agent');
+  if (ua) headers['user-agent'] = ua;
+  const xff = req.headers.get('x-forwarded-for');
+  if (xff) headers['x-forwarded-for'] = xff;
   if (!['GET', 'HEAD'].includes(req.method)) {
     // Writes: JSON only (a cross-site HTML form cannot send it without a
     // CORS preflight, which this app never grants), the CSRF token header,

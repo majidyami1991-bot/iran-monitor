@@ -588,7 +588,7 @@ class OllamaAdapter(Adapter):
     name = 'ollama/local'
 
     def __init__(self, base_url, model, timeout, *, expected_digest=None, num_ctx=4096, num_thread=None,
-                 temperature=0.1, keep_alive='5m', max_predict=1536, seed=None):
+                 temperature=0.1, keep_alive='5m', max_predict=2048, seed=None):
         from urllib.parse import urlsplit
         if local_ai_disabled_reason():
             raise GatewayError('local_ai_disabled')
@@ -637,7 +637,7 @@ class OllamaAdapter(Adapter):
     def predict_budget(self, user):
         # Persian output runs ~1.5-2.5 tokens per source word; JSON keys add a
         # little. Bounded so a long post cannot ask the CPU for an open-ended run.
-        return max(192, min(self.max_predict, 160 + int(len(user or '') * 1.2)))
+        return max(256, min(self.max_predict, 256 + int(len(user or '') * 1.5)))
 
     def request_body(self, system, user):
         predict = self.predict_override or self.predict_budget(user)
@@ -1097,7 +1097,7 @@ def build_adapter(config: GatewayConfig) -> Adapter:
                                  config.timeout_seconds, expected_digest=o.get('expected_digest'),
                                  num_ctx=o.get('num_ctx', 4096), num_thread=o.get('num_thread'),
                                  temperature=o.get('temperature', 0.1), keep_alive=o.get('keep_alive', '5m'),
-                                 max_predict=o.get('max_predict', 1536), seed=o.get('seed'))
+                                 max_predict=o.get('max_predict', 2048), seed=o.get('seed'))
         except GatewayError:
             return DisabledAdapter()
     if config.mode == Mode.LOCAL:

@@ -67,8 +67,8 @@ def discover_iiss():
         for it in items:
             iid = _item_id(it['source_id'], it['canonical_url'])
             row = conn.execute('''
-                INSERT INTO news_items (item_id, source_id, title, canonical_url, collected_at, fetched_at, adapter_type, provenance_status, topics)
-                VALUES (%s, %s, %s, %s, %s, %s, 'html_listing', 'COMPLETE', '[]'::jsonb)
+                INSERT INTO news_items (item_id, source_id, title, canonical_url, collected_at, fetched_at, adapter_type, provenance_status)
+                VALUES (%s, %s, %s, %s, %s, %s, 'html_listing', 'COMPLETE')
                 ON CONFLICT (canonical_url) DO NOTHING
                 RETURNING item_id
             ''', (iid, it['source_id'], it['title'], it['canonical_url'], now, now)).fetchone()
@@ -122,8 +122,8 @@ def discover_janes():
         for it in items:
             iid = _item_id(it['source_id'], it['canonical_url'])
             row = conn.execute('''
-                INSERT INTO news_items (item_id, source_id, title, canonical_url, collected_at, fetched_at, adapter_type, provenance_status, topics)
-                VALUES (%s, %s, %s, %s, %s, %s, 'html_listing', 'COMPLETE', '[]'::jsonb)
+                INSERT INTO news_items (item_id, source_id, title, canonical_url, collected_at, fetched_at, adapter_type, provenance_status)
+                VALUES (%s, %s, %s, %s, %s, %s, 'html_listing', 'COMPLETE')
                 ON CONFLICT (canonical_url) DO NOTHING
                 RETURNING item_id
             ''', (iid, it['source_id'], it['title'], it['canonical_url'], now, now)).fetchone()

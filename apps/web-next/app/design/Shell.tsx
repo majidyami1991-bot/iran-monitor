@@ -33,6 +33,7 @@ export const NAV_FA: NavItem[] = [
     { label: 'سناریوها', href: '/foresight/scenarios', note: 'نیازمند تحلیلگر' },
   ] },
   { label: 'پایش سامانه', children: [
+    { label: 'مدیریت کاربران', href: '/users', note: 'افزودن کاربر و گزارش فعالیت کاربران' },
     { label: 'پنل مدیریت هوش مصنوعی محلی', href: '/admin', note: 'همگام‌سازی، صف ترجمه، پشتیبان، هشدارها' },
     { label: 'وضعیت پایش', href: '/monitoring', note: 'گردآورنده و منابع' },
     { label: 'بازبینی محتوا', href: '/review/content', note: 'صف بازبینی اخبار' },
@@ -62,6 +63,7 @@ export const NAV_EN: NavItem[] = [
     { label: 'Scenarios', href: '/foresight/scenarios', note: 'Strategic analyst scenarios' },
   ] },
   { label: 'System Operations', children: [
+    { label: 'User Management', href: '/users', note: 'Create users and inspect activity logs' },
     { label: 'Local AI Admin', href: '/admin', note: 'Sync, queues, backup, alerts' },
     { label: 'Collector Monitoring', href: '/monitoring', note: 'Crawler cycles and feed status' },
     { label: 'Content Review', href: '/review/content', note: 'Editorial verification queue' },
@@ -325,13 +327,20 @@ function NavMenu({ item, pathname }: { item: Extract<NavItem, { children: NavLea
 
 export function Shell({ children, wide = false }: { title?: string; breadcrumb?: string; children: ReactNode; wide?: boolean }) {
   const { contentLang } = usePrefs();
+  const { user } = useAuth();
   const pathname = usePathname() || '/';
   const router = useRouter();
   const [drawer, setDrawer] = useState(false);
   const [q, setQ] = useState('');
 
   const isEn = contentLang === 'en';
-  const navItems = isEn ? NAV_EN : NAV_FA;
+  const isAdmin = user?.username === 'admin';
+  const rawNav = isEn ? NAV_EN : NAV_FA;
+  const navItems: NavItem[] = rawNav.map((item) =>
+    'children' in item
+      ? { ...item, children: item.children.filter((c) => (c.href !== '/users' && c.href !== '/admin') || isAdmin) }
+      : item
+  );
 
   useEffect(() => { setDrawer(false); }, [pathname]);
   useEffect(() => {

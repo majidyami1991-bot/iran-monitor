@@ -135,7 +135,7 @@ class ValidationResult:
 # attention, not an automatic rejection.
 _HARD_FAIL_FLAGS = frozenset(('empty_output', 'placeholder_text_detected', 'not_persian', 'echoes_source_language',
                               'untranslated_english', 'number_mismatch', 'number_added', 'date_mismatch',
-                              'distinctive_code_missing', 'output_too_long', 'model_commentary_or_markdown'))
+                              'distinctive_code_missing', 'output_too_short', 'output_too_long', 'model_commentary_or_markdown'))
 
 # Names and acronyms legitimately stay in Latin script (NORTHCOM, Air & Space
 # Forces Magazine, F-35, U.S.). Untranslated *prose* is what must fail — found

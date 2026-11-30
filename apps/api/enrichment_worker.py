@@ -333,7 +333,7 @@ def _finish(job_id, *, ok, error=None):
 
 def _fetch_item(item_id):
     rows = q('''SELECT n.item_id,n.title,n.canonical_url,n.published_at,
-        COALESCE(n.summary_text,n.summary),
+        n.summary,
         c.extraction_status,c.original_text,c.display_policy
         FROM news_items n LEFT JOIN news_item_content c USING(item_id) WHERE n.item_id=%s''', (item_id,))
     if not rows:
@@ -354,6 +354,7 @@ def process_extraction(item_id):
     result = ae.fetch_article(item['canonical_url'])
     text = '\n'.join(b['text'] for b in result['blocks'])
     if result['status'] != 'available' or not text.strip():
+        reason = result.get('reason', 'no_text_extracted')
         with psycopg.connect(DSN, autocommit=True) as c:
             c.execute('''INSERT INTO news_item_content(item_id,content_version,extraction_method,extraction_status,
                 display_policy,content_type,unavailable_reason,source_url)
@@ -361,8 +362,10 @@ def process_extraction(item_id):
                 ON CONFLICT(item_id) DO UPDATE SET extraction_status='unavailable',content_type='unavailable',
                 unavailable_reason=EXCLUDED.unavailable_reason,updated_at=now()
                 WHERE news_item_content.extraction_status IS DISTINCT FROM 'available'
-                ''', (item_id, result.get('reason', 'no_text_extracted'), item['canonical_url']))
-        raise RuntimeError(f"extraction_unavailable:{result.get('reason', 'empty')}")
+                ''', (item_id, reason, item['canonical_url']))
+        if reason == 'http_404':
+            return 'permanent_404'
+        raise RuntimeError(f"extraction_unavailable:{reason}")
 
     policy = 'full_syndicated' if is_plausible_full_text(text) else 'summary_only'
     digest = hashlib.sha256(text.encode('utf-8')).hexdigest()
@@ -564,7 +567,7 @@ def process_translation_title(item_id):
         WHERE item_id=%s AND field='title' AND target_language='fa' ''', (item_id,))
     if existing and existing[0][2]:
         return 'skipped_human_reviewed'
-    if existing and existing[0][0] == 'available' and existing[0][1] == digest:
+    if existing and existing[0][0] in ('available', 'translated_auto') and existing[0][1] == digest:
         return 'unchanged_skip'
 
     gateway = gw.build_default_gateway(DSN)
@@ -593,7 +596,7 @@ def process_translation_summary(item_id):
         WHERE item_id=%s AND field='summary' AND target_language='fa' ''', (item_id,))
     if existing and existing[0][2]:
         return 'skipped_human_reviewed'
-    if existing and existing[0][0] == 'available' and existing[0][1] == digest:
+    if existing and existing[0][0] in ('available', 'translated_auto') and existing[0][1] == digest:
         return 'unchanged_skip'
 
     gateway = gw.build_default_gateway(DSN)
@@ -622,7 +625,7 @@ def process_translation_body(item_id):
         WHERE item_id=%s AND field='body' AND target_language='fa' ''', (item_id,))
     if existing and existing[0][2]:
         return 'skipped_human_reviewed'
-    if existing and existing[0][0] == 'available' and existing[0][1] == digest:
+    if existing and existing[0][0] in ('available', 'translated_auto') and existing[0][1] == digest:
         return 'unchanged_skip'
 
     gateway = gw.build_default_gateway(DSN)
@@ -652,7 +655,7 @@ def process_ai_executive_summary(item_id):
         WHERE item_id=%s AND field='executive_summary' AND target_language='fa' ''', (item_id,))
     if existing and existing[0][2]:
         return 'skipped_human_reviewed'
-    if existing and existing[0][0] == 'available' and existing[0][1] == digest:
+    if existing and existing[0][0] in ('available', 'translated_auto') and existing[0][1] == digest:
         return 'unchanged_skip'
 
     gateway = gw.build_default_gateway(DSN)
@@ -682,7 +685,7 @@ def process_ai_why_it_matters(item_id):
         WHERE item_id=%s AND field='why_it_matters' AND target_language='fa' ''', (item_id,))
     if existing and existing[0][2]:
         return 'skipped_human_reviewed'
-    if existing and existing[0][0] == 'available' and existing[0][1] == digest:
+    if existing and existing[0][0] in ('available', 'translated_auto') and existing[0][1] == digest:
         return 'unchanged_skip'
 
     gateway = gw.build_default_gateway(DSN)
@@ -755,9 +758,15 @@ def process_classification(item_id):
             WHERE item_classifications.human_locked IS NOT TRUE''',
             (item_id, result.category_id, result.category_label, Jsonb(evidence_topics), result.taxonomy_version,
              result.method, result.confidence, 'matched: ' + ', '.join(evidence_topics[:8]) if evidence_topics else 'no keyword matched'))
-        c.execute('''UPDATE news_items SET classification=%s,taxonomy_version=%s,topics=%s WHERE item_id=%s
+        c.execute('''UPDATE news_items SET classification=%s,taxonomy_version=%s WHERE item_id=%s
             AND item_id NOT IN (SELECT item_id FROM item_classifications WHERE human_locked)''',
-            (result.category_label, result.taxonomy_version, Jsonb(evidence_topics), item_id))
+            (result.category_label, result.taxonomy_version, item_id))
+        c.execute('''DELETE FROM news_item_topics WHERE item_id=%s
+            AND item_id NOT IN (SELECT item_id FROM item_classifications WHERE human_locked)''', (item_id,))
+        for _tp in dict.fromkeys(t for t in evidence_topics if isinstance(t, str) and t.strip()):
+            c.execute('''INSERT INTO news_item_topics(item_id,topic)
+                SELECT %s,%s WHERE NOT EXISTS(SELECT 1 FROM item_classifications WHERE item_id=%s AND human_locked)
+                ON CONFLICT DO NOTHING''', (item_id, _tp.strip(), item_id))
     return f'{result.category_id}:confidence={result.confidence}:subtopics={[s["id"] for s in result.subtopics]}'
 
 
@@ -947,7 +956,7 @@ def enqueue_missing_translations(limit=100):
             rows = c.execute('''
                 SELECT n.item_id FROM news_items n
                 WHERE (n.summary IS NOT NULL AND length(trim(n.summary)) > 0
-                       OR n.summary_text IS NOT NULL AND length(trim(n.summary_text)) > 0)
+                       OR n.summary IS NOT NULL AND length(trim(n.summary)) > 0)
                   AND NOT EXISTS (
                       SELECT 1 FROM news_item_translations t 
                       WHERE t.item_id = n.item_id AND t.field = 'summary' AND t.target_language = 'fa'

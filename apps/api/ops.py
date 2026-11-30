@@ -8,7 +8,8 @@ from uuid import UUID
 from pathlib import Path
 from urllib.parse import urlsplit
 import psycopg
-from fastapi import Body, HTTPException, Query, Response
+from fastapi import Body, HTTPException, Query, Request, Response
+from auth import require_admin
 import classify_v2 as cv
 import ai_gateway as aig
 import enrichment_worker as ew
@@ -140,12 +141,11 @@ ALTER TABLE news_items ADD COLUMN IF NOT EXISTS summary_source text;
 ALTER TABLE news_items ADD COLUMN IF NOT EXISTS summary_available boolean;
 ALTER TABLE news_items ADD COLUMN IF NOT EXISTS content_language text;
 ALTER TABLE news_items ADD COLUMN IF NOT EXISTS fetched_at timestamptz;
-ALTER TABLE news_items ADD COLUMN IF NOT EXISTS summary_raw text;
-ALTER TABLE news_items ADD COLUMN IF NOT EXISTS summary_text text;
 ALTER TABLE news_items ADD COLUMN IF NOT EXISTS classification text;
 ALTER TABLE news_items ADD COLUMN IF NOT EXISTS taxonomy_version text;
-ALTER TABLE news_items ADD COLUMN IF NOT EXISTS topics jsonb NOT NULL DEFAULT '[]'::jsonb;
 CREATE TABLE IF NOT EXISTS item_classifications(item_id text PRIMARY KEY REFERENCES news_items(item_id),category_id text NOT NULL,category_label text NOT NULL,topics jsonb NOT NULL DEFAULT '[]'::jsonb,taxonomy_version text NOT NULL,method text NOT NULL,classified_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS news_item_topics(item_id text NOT NULL REFERENCES news_items(item_id) ON DELETE CASCADE,topic text NOT NULL,PRIMARY KEY(item_id,topic));
+CREATE INDEX IF NOT EXISTS news_item_topics_topic_idx ON news_item_topics(topic);
 CREATE TABLE IF NOT EXISTS collection_runs(run_id text PRIMARY KEY,started_at timestamptz NOT NULL,finished_at timestamptz,trigger_type text NOT NULL,status text NOT NULL,sources_planned integer NOT NULL DEFAULT 11,sources_attempted integer NOT NULL DEFAULT 0,sources_succeeded integer NOT NULL DEFAULT 0,sources_failed integer NOT NULL DEFAULT 0,http_requests integer NOT NULL DEFAULT 0,response_bytes bigint NOT NULL DEFAULT 0,items_observed integer NOT NULL DEFAULT 0,items_inserted integer NOT NULL DEFAULT 0,duplicates integer NOT NULL DEFAULT 0,updates integer NOT NULL DEFAULT 0,rejected integer NOT NULL DEFAULT 0,error_summary text,collector_version text NOT NULL,skipped_locked boolean NOT NULL DEFAULT false);
 CREATE TABLE IF NOT EXISTS source_run_results(run_id text NOT NULL REFERENCES collection_runs(run_id),source_id text NOT NULL REFERENCES sources(source_id),started_at timestamptz NOT NULL,finished_at timestamptz,status text NOT NULL,http_status integer,response_bytes bigint NOT NULL DEFAULT 0,observed integer NOT NULL DEFAULT 0,inserted integer NOT NULL DEFAULT 0,duplicates integer NOT NULL DEFAULT 0,rejected integer NOT NULL DEFAULT 0,error_class text,error_message_sanitized text,PRIMARY KEY(run_id,source_id));
 ALTER TABLE source_run_results ADD COLUMN IF NOT EXISTS error_stage text;
@@ -372,7 +372,6 @@ CREATE TABLE IF NOT EXISTS ai_runtime_config (
   enabled_why_it_matters boolean NOT NULL DEFAULT false,
   enabled_key_points boolean NOT NULL DEFAULT false,
   enabled_assistant boolean NOT NULL DEFAULT false,
-  last_connection_test timestamptz,
   last_connection_status text,
   last_connection_error text,
   updated_at timestamptz NOT NULL DEFAULT now(),
@@ -446,13 +445,13 @@ def migrate():
             if display and display.startswith(('http://','https://')):display=None
             safe_name=display or host
             tier=(readiness.get('implementation_tier') if readiness else None) or cap.get('implementation_tier') or ('TIER_1_FEED' if readiness else None)
-            c.execute('''UPDATE sources SET name=%s,display_name=COALESCE(display_name,%s),canonical_url=COALESCE(canonical_url,%s),source_url=COALESCE(source_url,%s),hostname=COALESCE(hostname,%s),source_type=COALESCE(source_type,%s),category=COALESCE(category,%s),feed_url=COALESCE(feed_url,%s),collection_tier=COALESCE(collection_tier,%s),enabled_for_scheduler=%s,health_status=CASE WHEN last_success_at IS NOT NULL THEN health_status ELSE 'not_run' END WHERE source_id=%s''',(safe_name,display,canonical,canonical,host,r.get('source_type'),r.get('canonical_category'),readiness.get('verified_feed_url') if readiness else None,tier,bool(readiness),sid))
+            c.execute('''UPDATE sources SET name=%s,display_name=COALESCE(display_name,%s),canonical_url=COALESCE(canonical_url,%s),source_url=COALESCE(source_url,%s),hostname=COALESCE(hostname,%s),source_type=COALESCE(source_type,%s),category=COALESCE(category,%s),feed_url=COALESCE(%s,feed_url),collection_tier=COALESCE(collection_tier,%s),enabled_for_scheduler=%s,health_status=CASE WHEN last_success_at IS NOT NULL THEN health_status ELSE 'not_run' END WHERE source_id=%s''',(safe_name,display,canonical,canonical,host,r.get('source_type'),r.get('canonical_category'),readiness.get('verified_feed_url') if readiness else None,tier,bool(readiness),sid))
         # Legacy entries lack captured RSS payloads. Keep NULL summary_available
         # to mean unknown; never convert missing historic evidence to source-absent.
         # Only collected_at is evidence of a feed retrieval. Older seed rows
         # have neither collected_at nor fetched_at; do not mislabel insert time.
         c.execute('UPDATE news_items SET fetched_at=NULL WHERE collected_at IS NULL AND fetched_at=created_at')
-        c.execute('UPDATE news_items SET fetched_at=COALESCE(fetched_at,collected_at),summary_text=COALESCE(summary_text,summary)')
+        c.execute('UPDATE news_items SET fetched_at=COALESCE(fetched_at,collected_at)')
         # Classification is recomputed from the item's own text, not copied from
         # whatever the table already held: a stale row must not survive because it
         # was written first. Keep the input identical to the collector's
@@ -487,7 +486,7 @@ def migrate():
             locked=set()
         else:
             locked={r[0] for r in c.execute('SELECT item_id FROM item_classifications WHERE human_locked').fetchall()}
-            c.execute("SET app.classification_writer='api_startup_backfill:classify_v2:title+COALESCE(original_text,summary_text,summary)'")
+            c.execute("SET app.classification_writer='api_startup_backfill:classify_v2:title+COALESCE(original_text,summary)'")
             rows=None
         # Use the richer extracted article body when available (same input
         # enrichment_worker.process_classification uses) — not just the RSS
@@ -496,7 +495,7 @@ def migrate():
         # live: 431 -> 378 security_defense items after a restart because this
         # query used to read only news_items.summary.
         if rows is None:
-            rows=c.execute('''SELECT n.item_id,n.title,COALESCE(cn.original_text,n.summary_text,n.summary)
+            rows=c.execute('''SELECT n.item_id,n.title,COALESCE(cn.original_text,n.summary)
                 FROM news_items n LEFT JOIN news_item_content cn USING(item_id) ORDER BY n.item_id''').fetchall()
         for iid,title,summary in rows:
             if iid in locked:continue
@@ -511,8 +510,83 @@ def migrate():
                    OR item_classifications.taxonomy_version IS DISTINCT FROM EXCLUDED.taxonomy_version''',
                 (iid,r.category_id,r.category_label,json.dumps(evidence,ensure_ascii=False),r.taxonomy_version,r.method,
                  r.confidence,('matched: '+', '.join(evidence[:8])) if evidence else 'no keyword matched'))
-        c.execute('''UPDATE news_items n SET classification=i.category_label,taxonomy_version=i.taxonomy_version,topics=i.topics FROM item_classifications i
-            WHERE i.item_id=n.item_id AND (n.classification IS DISTINCT FROM i.category_label OR n.topics IS DISTINCT FROM i.topics OR n.taxonomy_version IS DISTINCT FROM i.taxonomy_version)''')
+        c.execute('''UPDATE news_items n SET classification=i.category_label,taxonomy_version=i.taxonomy_version FROM item_classifications i
+            WHERE i.item_id=n.item_id AND (n.classification IS DISTINCT FROM i.category_label OR n.taxonomy_version IS DISTINCT FROM i.taxonomy_version)''')
+        c.execute('''INSERT INTO news_item_topics(item_id,topic)
+            SELECT i.item_id, btrim(x.topic)
+            FROM item_classifications i
+            CROSS JOIN LATERAL jsonb_array_elements_text(COALESCE(i.topics,'[]'::jsonb)) AS x(topic)
+            WHERE btrim(x.topic) <> ''
+            ON CONFLICT DO NOTHING''')
+        # One-time idempotent schema cleanup for both local and server databases
+        c.execute('''CREATE TABLE IF NOT EXISTS schema_migrations(
+            version text PRIMARY KEY, description text NOT NULL, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())''')
+        _mig_ver = '2026.11.29-schema-cleanup'
+        if not c.execute('SELECT 1 FROM schema_migrations WHERE version=%s', (_mig_ver,)).fetchone():
+            c.execute('ALTER TABLE news_items DROP COLUMN IF EXISTS topics')
+            c.execute('ALTER TABLE ai_runtime_config DROP COLUMN IF EXISTS last_connection_test')
+            if c.execute("SELECT to_regclass('public.stories')").fetchone()[0]:
+                c.execute('''
+                    ALTER TABLE stories ADD COLUMN IF NOT EXISTS rule_name text;
+                    ALTER TABLE stories ADD COLUMN IF NOT EXISTS lead_image_url text;
+                    ALTER TABLE stories ADD COLUMN IF NOT EXISTS lead_monogram text;
+                    ALTER TABLE stories ADD COLUMN IF NOT EXISTS lead_category_id text;
+                ''')
+                c.execute('''UPDATE stories SET
+                    rule_name = COALESCE(rule_name, evidence->>'rule'),
+                    lead_image_url = COALESCE(lead_image_url, visual->>'image_url'),
+                    lead_monogram = COALESCE(lead_monogram, visual->>'monogram'),
+                    lead_category_id = COALESCE(lead_category_id, visual->>'category_id')''')
+                c.execute('''CREATE TABLE IF NOT EXISTS story_items(
+                    story_id text NOT NULL REFERENCES stories(story_id) ON DELETE CASCADE,
+                    item_id text NOT NULL REFERENCES news_items(item_id) ON DELETE CASCADE,
+                    position integer NOT NULL DEFAULT 0,
+                    kind text,
+                    href text,
+                    PRIMARY KEY(story_id, item_id))''')
+                c.execute('''INSERT INTO story_items(story_id, item_id, position, kind, href)
+                    SELECT s.story_id, f.val->>'item_id', (f.ord - 1)::int, f.val->>'kind', f.val->>'href'
+                    FROM stories s
+                    CROSS JOIN LATERAL jsonb_array_elements(COALESCE(s.frames,'[]'::jsonb)) WITH ORDINALITY AS f(val, ord)
+                    WHERE f.val->>'item_id' IS NOT NULL
+                      AND EXISTS (SELECT 1 FROM news_items n WHERE n.item_id = f.val->>'item_id')
+                    ON CONFLICT DO NOTHING''')
+            c.execute('INSERT INTO schema_migrations(version, description, checksum) VALUES(%s, %s, %s)',
+                      (_mig_ver, 'Normalize news_item_topics and story_items; drop redundant news_items.topics and ai_runtime_config.last_connection_test', 'v1'))
+        _mig_ver2 = '2026.11.29-schema-cleanup-v2'
+        if not c.execute('SELECT 1 FROM schema_migrations WHERE version=%s', (_mig_ver2,)).fetchone():
+            cols_ni = {r[0] for r in c.execute("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='news_items'").fetchall()}
+            if 'summary_text' in cols_ni:
+                c.execute("UPDATE news_items SET summary = COALESCE(NULLIF(btrim(summary_text), ''), summary)")
+            if 'language' in cols_ni:
+                c.execute('UPDATE news_items SET content_language = COALESCE(content_language, language)')
+            c.execute('ALTER TABLE news_items DROP COLUMN IF EXISTS summary_raw')
+            c.execute('ALTER TABLE news_items DROP COLUMN IF EXISTS summary_text')
+            c.execute('ALTER TABLE news_items DROP COLUMN IF EXISTS language')
+            c.execute('INSERT INTO schema_migrations(version, description, checksum) VALUES(%s, %s, %s)',
+                      (_mig_ver2, 'Drop redundant news_items.summary_raw, summary_text, and dead language columns', 'v1'))
+        _mig_ver3 = '2026.11.30-circuit-breaker-scopes'
+        if not c.execute('SELECT 1 FROM schema_migrations WHERE version=%s', (_mig_ver3,)).fetchone():
+            c.execute('''DELETE FROM source_circuit_breakers WHERE domain NOT LIKE '%%:%%' ''')
+            c.execute('''UPDATE sources SET consecutive_failures = 0, health_status = 'not_run'
+                WHERE name IN ('www.realcleardefense.com', 'defence-blog.com', 'breakingdefense.com')''')
+            c.execute('INSERT INTO schema_migrations(version, description, checksum) VALUES(%s, %s, %s)',
+                      (_mig_ver3, 'Separate circuit breaker keys by scope (feed:/sitemap:/article:) and clear spilled feed blocks', 'v1'))
+        _mig_ver4 = '2026.11.30-source-names-and-feeds'
+        if not c.execute('SELECT 1 FROM schema_migrations WHERE version=%s', (_mig_ver4,)).fetchone():
+            _name_fixes = [
+                ('www.centcom.mil', 'U.S. CENTCOM'),
+                ('www.armyrecognition.com', 'Army Recognition'),
+                ('www.airuniversity.af.edu', 'Air University'),
+                ('www.war.gov', 'U.S. Department of Defense'),
+                ('thedefensepost.com', 'The Defense Post'),
+                ('www.brookings.edu', 'Brookings Institution'),
+                ('www.nationaldefensemagazine.org', 'National Defense Magazine'),
+            ]
+            for sname, dname in _name_fixes:
+                c.execute('UPDATE sources SET display_name = %s WHERE name = %s', (dname, sname))
+            c.execute('INSERT INTO schema_migrations(version, description, checksum) VALUES(%s, %s, %s)',
+                      (_mig_ver4, 'Set canonical display_name for CENTCOM and other mislabelled sources', 'v1'))
         # Phase 8A is backfilled only if complete sanitized per-source evidence exists.
         ev=Path('/ops-evidence')
         manifest=ev/'final-report.json'
@@ -557,10 +631,10 @@ def register_ops(app):
         if sort not in ('newest','oldest'):raise HTTPException(422,'invalid_sort')
         if translation is not None and translation not in ('available','pending','unavailable','error'):raise HTTPException(422,'invalid_translation')
         clauses=[];args=[]
-        if search:clauses.append("(n.title ILIKE %s OR COALESCE(n.summary_text,n.summary,'') ILIKE %s)");args += [f'%{search[:200]}%',f'%{search[:200]}%']
+        if search:clauses.append("(n.title ILIKE %s OR COALESCE(n.summary,'') ILIKE %s)");args += [f'%{search[:200]}%',f'%{search[:200]}%']
         if source_id:clauses.append('n.source_id=%s');args.append(source_id)
         if category:clauses.append('n.classification=%s');args.append(category[:100])
-        if topic:clauses.append('n.topics @> %s::jsonb');args.append(json.dumps([topic[:100]],ensure_ascii=False))
+        if topic:clauses.append('EXISTS (SELECT 1 FROM news_item_topics nt WHERE nt.item_id=n.item_id AND nt.topic=%s)');args.append(topic[:100])
         if window!='all':clauses.append("COALESCE(n.published_at,n.fetched_at)>=now()-(%s || ' hours')::interval AND COALESCE(n.published_at,n.fetched_at)<=now()");args.append({'24h':'24','7d':'168','30d':'720'}[window])
         if translation:clauses.append("COALESCE((SELECT status FROM news_item_translations t WHERE t.item_id=n.item_id AND t.field='summary' AND t.target_language='fa'),'pending')=%s");args.append(translation)
         if has_image is not None:clauses.append(("EXISTS" if has_image else "NOT EXISTS")+" (SELECT 1 FROM news_item_media m WHERE m.item_id=n.item_id AND m.relevance='article_image')")
@@ -569,9 +643,9 @@ def register_ops(app):
         where=' WHERE '+' AND '.join(clauses) if clauses else ''
         order='COALESCE(n.published_at,n.fetched_at) '+('ASC' if sort=='oldest' else 'DESC')+' NULLS LAST,n.item_id'
         total=q('SELECT count(*) FROM news_items n'+where,args)[0][0]
-        rows=q('''SELECT n.item_id,n.source_id,n.title,COALESCE(n.summary_text,n.summary) summary,
+        rows=q('''SELECT n.item_id,n.source_id,n.title,n.summary summary,
             n.summary_source,n.summary_available,n.content_language,n.canonical_url,n.external_guid,n.published_at,
-            COALESCE(n.fetched_at,n.collected_at) fetched_at,n.first_seen_at,n.classification,n.topics,
+            COALESCE(n.fetched_at,n.collected_at) fetched_at,n.first_seen_at,n.classification,COALESCE((SELECT jsonb_agg(t.topic ORDER BY t.topic) FROM news_item_topics t WHERE t.item_id=n.item_id),'[]'::jsonb),
             n.taxonomy_version,n.provenance_status,COALESCE(NULLIF(s.display_name,''),s.hostname),s.hostname,s.source_type,s.category,
             ts.status,ts.text,tt.status,tt.text,img.url,img.alt_text,img.verification_status,
             COALESCE(cn.extraction_status,'not_processed'),COALESCE(cn.display_policy,'link_only'),COALESCE(cn.text_chars,0),
@@ -596,7 +670,7 @@ def register_ops(app):
 
     @app.get('/api/v1/news/{item_id}')
     def news_item(item_id:str):
-        rows=q('''SELECT n.item_id,n.source_id,n.title,COALESCE(n.summary_text,n.summary),n.summary_source,n.summary_available,n.content_language,n.canonical_url,n.external_guid,n.published_at,COALESCE(n.fetched_at,n.collected_at),n.first_seen_at,n.classification,n.topics,n.taxonomy_version,n.provenance_status,s.display_name,s.hostname,s.source_type,s.canonical_url,s.feed_url FROM news_items n JOIN sources s USING(source_id) WHERE n.item_id=%s''',(item_id,))
+        rows=q('''SELECT n.item_id,n.source_id,n.title,n.summary,n.summary_source,n.summary_available,n.content_language,n.canonical_url,n.external_guid,n.published_at,COALESCE(n.fetched_at,n.collected_at),n.first_seen_at,n.classification,COALESCE((SELECT jsonb_agg(t.topic ORDER BY t.topic) FROM news_item_topics t WHERE t.item_id=n.item_id),'[]'::jsonb),n.taxonomy_version,n.provenance_status,s.display_name,s.hostname,s.source_type,s.canonical_url,s.feed_url FROM news_items n JOIN sources s USING(source_id) WHERE n.item_id=%s''',(item_id,))
         if not rows:raise HTTPException(404,'news_item_not_found')
         item=dict(zip(['item_id','source_id','title','summary','summary_source','summary_available','content_language','canonical_url','external_guid','published_at','fetched_at','first_seen_at','category','topics','taxonomy_version','provenance_status','source_name','hostname','source_type','source_url','feed_url'],rows[0]))
         item['content']=_content_block(item_id)
@@ -821,20 +895,20 @@ def register_ops(app):
             FROM news_items n WHERE {filt} GROUP BY 1 ORDER BY count DESC,label''', ['label','count','sources','latest'],args)
         topics=objects(f'''SELECT x.topic,count(*)::int count,count(DISTINCT n.source_id)::int sources,
             max(COALESCE(n.published_at,n.fetched_at)) latest
-            FROM news_items n CROSS JOIN LATERAL jsonb_array_elements_text(COALESCE(n.topics,'[]'::jsonb)) AS x(topic)
+            FROM news_items n JOIN news_item_topics x USING(item_id)
             WHERE {filt} GROUP BY 1 ORDER BY count DESC,x.topic LIMIT 50''',['topic','count','sources','latest'],args)
         # Attach compact provenance context for drill-down; do not infer semantics.
         for row in topics:
             topic=row['topic']
-            row['previous_count']=q('''SELECT count(*) FROM news_items n CROSS JOIN LATERAL jsonb_array_elements_text(COALESCE(n.topics,'[]'::jsonb)) x(topic)
+            row['previous_count']=q('''SELECT count(*) FROM news_items n JOIN news_item_topics x USING(item_id)
                 WHERE x.topic=%s AND COALESCE(n.published_at,n.fetched_at)>=now()-(%s || ' hours')::interval
                 AND COALESCE(n.published_at,n.fetched_at)<now()-(%s || ' hours')::interval''',(topic,hours or 1440,hours or 720))[0][0] if hours else 0
             row['source_names']=objects(f'''SELECT DISTINCT COALESCE(NULLIF(s.display_name,''),s.hostname) name
-                FROM news_items n JOIN sources s USING(source_id) CROSS JOIN LATERAL jsonb_array_elements_text(COALESCE(n.topics,'[]'::jsonb)) x(topic)
+                FROM news_items n JOIN sources s USING(source_id) JOIN news_item_topics x USING(item_id)
                 WHERE x.topic=%s AND {filt} ORDER BY name LIMIT 5''',['name'],(topic,*args))
             row['recent_news']=objects(f'''SELECT n.item_id,n.title,n.canonical_url,COALESCE(n.published_at,n.fetched_at) observed_at,
                 COALESCE(NULLIF(s.display_name,''),s.hostname) source_name
-                FROM news_items n JOIN sources s USING(source_id) CROSS JOIN LATERAL jsonb_array_elements_text(COALESCE(n.topics,'[]'::jsonb)) x(topic)
+                FROM news_items n JOIN sources s USING(source_id) JOIN news_item_topics x USING(item_id)
                 WHERE x.topic=%s AND {filt} ORDER BY COALESCE(n.published_at,n.fetched_at) DESC NULLS LAST LIMIT 5''',
                 ['item_id','title','canonical_url','observed_at','source_name'],(topic,*args))
         source_rows=objects(f'''SELECT COALESCE(NULLIF(s.display_name,''),s.hostname) label,count(n.item_id)::int count,
@@ -859,7 +933,7 @@ def register_ops(app):
         previous=q("SELECT count(*) FROM news_items WHERE COALESCE(published_at,fetched_at)>=now()-(%s || ' hours')::interval AND COALESCE(published_at,fetched_at)<now()-(%s || ' hours')::interval",(hours*2,hours))[0][0]
         quiet=q("SELECT COALESCE(NULLIF(s.display_name,''),s.hostname),s.hostname FROM sources s WHERE NOT EXISTS(SELECT 1 FROM news_items n WHERE n.source_id=s.source_id AND COALESCE(n.published_at,n.fetched_at)>=now()-(%s || ' hours')::interval AND COALESCE(n.published_at,n.fetched_at)<=now()) ORDER BY s.hostname",(hours,))
         cats=q("SELECT classification,count(*)::int FROM news_items WHERE COALESCE(published_at,fetched_at)>=now()-(%s || ' hours')::interval AND COALESCE(published_at,fetched_at)<=now() GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 3",(hours,))
-        tops=q("SELECT x.topic,count(*)::int, count(DISTINCT n.source_id)::int FROM news_items n,LATERAL jsonb_array_elements_text(n.topics) AS x(topic) WHERE COALESCE(n.published_at,n.fetched_at)>=now()-(%s || ' hours')::interval AND COALESCE(n.published_at,n.fetched_at)<=now() GROUP BY 1 ORDER BY 2 DESC,3 DESC,1 LIMIT 5",(hours,))
+        tops=q("SELECT x.topic,count(*)::int, count(DISTINCT n.source_id)::int FROM news_items n JOIN news_item_topics x USING(item_id) WHERE COALESCE(n.published_at,n.fetched_at)>=now()-(%s || ' hours')::interval AND COALESCE(n.published_at,n.fetched_at)<=now() GROUP BY 1 ORDER BY 2 DESC,3 DESC,1 LIMIT 5",(hours,))
         leaders=q("SELECT COALESCE(NULLIF(s.display_name,''),s.hostname),s.hostname,count(*)::int FROM news_items n JOIN sources s USING(source_id) WHERE COALESCE(n.published_at,n.fetched_at)>=now()-(%s || ' hours')::interval AND COALESCE(n.published_at,n.fetched_at)<=now() GROUP BY s.source_id,s.display_name,s.hostname ORDER BY 3 DESC,1 LIMIT 5",(hours,))
         return {'window':window,'items':counts[0],'active_sources':counts[1],'previous_items':previous,'change':counts[0]-previous,'categories':cats,'topics':tops,'leading_sources':leaders,'sources_without_recent_items':quiet,'method':'Counts and rule-based keyword categories from PostgreSQL; descriptive only.'}
 
@@ -978,8 +1052,9 @@ def register_ops(app):
     app.get('/api/v1/ai/usage')(ai_cost_usage)
 
     @app.get('/api/v1/admin/ai/config')
-    def admin_ai_config():
+    def admin_ai_config(request: Request):
         """Retrieve current AI runtime configuration, active circuit breakers, and queue statistics."""
+        require_admin(request)
         cfg = aig.get_runtime_config(DSN)
         queue_rows = q('''SELECT stage, status, count(*)::int FROM enrichment_jobs
             WHERE stage IN ('translation_summary', 'translation_title', 'translation_body',
@@ -1020,14 +1095,16 @@ def register_ops(app):
         }
 
     @app.post('/api/v1/admin/ai/config')
-    def admin_ai_update_config(payload: dict = Body(...)):
+    def admin_ai_update_config(request: Request, payload: dict = Body(...)):
         """Update AI runtime configuration (endpoint, models, concurrency, timeouts, capability toggles)."""
+        require_admin(request)
         updated = aig.update_runtime_config(DSN, **payload)
         return {'ok': True, 'config': updated}
 
     @app.post('/api/v1/admin/ai/test-connection')
-    def admin_ai_test_connection(payload: dict = Body(default={})):
+    def admin_ai_test_connection(request: Request, payload: dict = Body(default={})):
         """Non-destructive test of Ollama connectivity and model availability."""
+        require_admin(request)
         cfg = aig.get_runtime_config(DSN)
         base_url = (payload.get('base_url') or cfg.get('base_url') or 'http://host.docker.internal:11434').strip()
         model = (payload.get('model') or cfg.get('model_translation') or 'gemma4:e2b').strip()
@@ -1042,8 +1119,9 @@ def register_ops(app):
         return res
 
     @app.post('/api/v1/admin/ai/test-translation')
-    def admin_ai_test_translation(payload: dict = Body(...)):
+    def admin_ai_test_translation(request: Request, payload: dict = Body(...)):
         """Safely test translation on a short text snippet without enqueuing background work."""
+        require_admin(request)
         text = (payload.get('text') or '').strip()
         if not text:
             raise HTTPException(422, 'Text cannot be empty')
@@ -1110,7 +1188,7 @@ def register_ops(app):
 
     @app.get('/api/v1/news/{item_id}/content-intelligence')
     def content_intelligence_detail(item_id:str):
-        rows=q('SELECT n.title,n.content_language,COALESCE(n.summary_text,n.summary) FROM news_items n WHERE n.item_id=%s',(item_id,))
+        rows=q('SELECT n.title,n.content_language,n.summary FROM news_items n WHERE n.item_id=%s',(item_id,))
         if not rows:raise HTTPException(404,'news_item_not_found')
         title,content_language,summary=rows[0]
         content_row=q('SELECT original_text,original_language FROM news_item_content WHERE item_id=%s',(item_id,))

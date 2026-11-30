@@ -88,7 +88,7 @@ def _hit(col, weight):
 
 
 NEWS_SQL = '''
-SELECT 'news' AS type, n.item_id AS record_id, n.title, COALESCE(NULLIF(btrim(n.summary_text), ''), n.summary) AS summary,
+SELECT 'news' AS type, n.item_id AS record_id, n.title, n.summary AS summary,
   CASE WHEN tt.status='available' AND tt.review_status IS DISTINCT FROM 'needs_review' THEN tt.text END AS title_fa,
   CASE WHEN ts.status='available' AND ts.review_status IS DISTINCT FROM 'needs_review' THEN ts.text END AS summary_fa,
   n.canonical_url, COALESCE(n.published_at, n.fetched_at, n.collected_at) AS published_at,
@@ -108,7 +108,7 @@ WHERE COALESCE(n.published_at, n.fetched_at, n.collected_at) >= %(since)s
   AND (%(topic)s::text IS NULL OR a.category_id = %(topic)s)
 '''.format(title_hit=_hit('n.title', 3), title_fa_hit=_hit("COALESCE(tt.text, '')", 3),
            sum_fa_hit=_hit("COALESCE(ts.text, '')", 2),
-           sum_hit=_hit("COALESCE(n.summary_text, n.summary, '')", 1),
+           sum_hit=_hit("COALESCE(n.summary, '')", 1),
            meta_hit=_hit("COALESCE(a.category_label, '') || ' ' || COALESCE(s.display_name, s.hostname, '')", 1))
 
 X_SQL = '''
@@ -143,7 +143,7 @@ def _excerpt(r, use_translations=True):
 
 
 V13_SQL = '''
-SELECT 'news' AS type, n.item_id AS record_id, n.title, COALESCE(NULLIF(btrim(n.summary_text), ''), n.summary) AS summary,
+SELECT 'news' AS type, n.item_id AS record_id, n.title, n.summary AS summary,
   n.canonical_url, COALESCE(n.published_at, n.fetched_at, n.collected_at) AS published_at,
   COALESCE(NULLIF(s.display_name, ''), s.hostname) AS source_name, n.source_id, ev.event_id
 FROM news_items n
@@ -208,7 +208,7 @@ def search_v13(dsn, plan, *, now=None, limit=200):
         for i, a in enumerate(plan.anchors):
             hints = _literal_hints(a)
             if hints:
-                where.append(f"(n.title || ' ' || COALESCE(n.summary_text, n.summary, '')) ILIKE ANY(%(h{i})s)")
+                where.append(f"(n.title || ' ' || COALESCE(n.summary, '')) ILIKE ANY(%(h{i})s)")
                 args[f'h{i}'] = [_like(h) for h in hints]
     sql = V13_SQL + ''.join(' AND ' + w for w in where) + ' ORDER BY published_at DESC NULLS LAST, record_id LIMIT %(lim)s'
     with psycopg.connect(dsn, row_factory=dict_row) as c:

@@ -429,7 +429,8 @@ class SourceCircuitBreaker:
 
     def _extract_domain(self, url: str) -> str:
         try:
-            return urllib.parse.urlparse(url).netloc.lower().split(':')[0]
+            host = urllib.parse.urlparse(url).netloc.lower().split(':')[0]
+            return f'article:{host}' if host else ''
         except Exception:
             return ''
 

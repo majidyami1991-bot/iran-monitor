@@ -97,6 +97,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = () => {
+    try {
+      const token = localStorage.getItem(TOKEN_KEY);
+      if (token) {
+        fetch('/api/v1/auth/logout', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-im-token': token,
+          },
+          body: '{}',
+          keepalive: true,
+        }).catch(() => {});
+      }
+    } catch {
+      // Ignore storage errors
+    }
     setUser(null);
     localStorage.removeItem(STORAGE_KEY);
     localStorage.removeItem(TOKEN_KEY);

@@ -85,12 +85,53 @@ def log_failure(*,run_id,source_id,stage,exc,item_index=None,feed_format=None,fi
     record={'run_id':run_id,'source_id':source_id,'stage':stage,'exception_class':type(exc).__name__,'exception_message_sanitized':safe_message(exc),'stack_trace_sanitized':safe_trace(exc),'item_index':item_index,'feed_format':feed_format,'field_names':sorted(field_names or []),'value_types':value_types or {},'collector_version':VERSION}
     LOG.error(json.dumps(record,ensure_ascii=False,separators=(',',':')))
     return record
+def _title_from_url(url_path):
+    slug = (url_path or '').rstrip('/').rsplit('/', 1)[-1]
+    slug = re.sub(r'\.(html?|php|aspx?)$', '', slug, flags=re.IGNORECASE)
+    words = [w for w in re.split(r'[-_]+', slug) if w]
+    return ' '.join(words).title()[:240] if words else ''
+
+def _resolve_sitemap_bytes(body, fetch_fn=None):
+    """If body is a <sitemapindex>, fetch the newest article/post sub-sitemap."""
+    try:
+        root = ET.fromstring(body)
+    except Exception:
+        return body
+    if root.tag.rsplit('}', 1)[-1].lower() != 'sitemapindex':
+        return body
+    candidates = []
+    for sm in root.findall('.//{*}sitemap'):
+        loc = (sm.findtext('{*}loc') or '').strip()
+        lm = (sm.findtext('{*}lastmod') or '').strip()
+        if not loc:
+            continue
+        low = loc.lower()
+        prio = 2 if any(k in low for k in ('news-sitemap', 'post-sitemap', 'article-sitemap')) else (
+            0 if any(k in low for k in ('tag', 'author', 'category', 'page-sitemap', 'status')) else 1
+        )
+        candidates.append((prio, lm, loc))
+    if not candidates:
+        return body
+    candidates.sort(reverse=True)
+    target_url = candidates[0][2]
+    fetcher = fetch_fn or one_request
+    st, sub_body, _, _, err = fetcher(target_url)
+    if st != 200 or not sub_body:
+        raise ValueError(err or f'sitemap_fetch_http_{st}')
+    return sub_body
+
 def parse(data,sid,received):
     if isinstance(data, (bytes, bytearray)):
-        if data.lstrip()[:100].lower().startswith((b'<!doctype html', b'<html')):
+        head = data.lstrip()[:400].lower()
+        if head.startswith((b'<!doctype html', b'<html')):
+            if b'_incapsula_resource' in head or b'cf-browser-verification' in head:
+                raise ValueError('waf_blocked: html_challenge')
             raise ValueError('unsupported_feed_format: html_returned')
     else:
-        if str(data).lstrip()[:100].lower().startswith(('<!doctype html', '<html')):
+        head = str(data).lstrip()[:400].lower()
+        if head.startswith(('<!doctype html', '<html')):
+            if '_incapsula_resource' in head or 'cf-browser-verification' in head:
+                raise ValueError('waf_blocked: html_challenge')
             raise ValueError('unsupported_feed_format: html_returned')
     try:
         root=ET.fromstring(data)
@@ -108,6 +149,61 @@ def parse(data,sid,received):
     if tag in ('rss','rdf'):
         nodes=root.findall('.//{*}item')
     elif tag=='feed':nodes=root.findall('{*}entry')
+    elif tag=='urlset':
+        url_nodes = root.findall('{*}url')
+        parsed_urls = []
+        for u_node in url_nodes:
+            loc = (text(u_node, '{*}loc') or '').strip()
+            lm = (text(u_node, '{*}lastmod') or text(u_node, '{*}publication_date') or '').strip()
+            parsed_urls.append((lm, loc, u_node))
+        parsed_urls.sort(key=lambda x: x[0], reverse=True)
+        nodes = [x[2] for x in parsed_urls[:30]]
+        items=[];rejected=0;seen=set()
+        for n in nodes:
+            try:
+                link = (text(n, '{*}loc') or '').strip()
+                u = urlsplit(link)
+                if u.scheme not in ('http', 'https') or not u.hostname or u.username or u.password:
+                    raise ValueError()
+                title = (text(n, '{*}title') or _title_from_url(u.path)).strip()
+                if not title:
+                    raise ValueError()
+                canonical = urlunsplit((u.scheme.lower(), u.netloc.lower(), u.path or '/', urlencode([(k,v) for k,v in parse_qsl(u.query) if not k.lower().startswith(('utm_','fbclid','gclid'))]), ''))
+                sidhash = hashlib.sha256((sid + '|' + canonical).encode()).hexdigest()
+                if sidhash in seen:
+                    rejected += 1
+                    continue
+                seen.add(sidhash)
+                rawdate = text(n, '{*}lastmod') or text(n, '{*}publication_date')
+                published = None
+                if rawdate:
+                    try:
+                        published = datetime.fromisoformat(rawdate.replace('Z', '+00:00')).astimezone(timezone.utc)
+                    except ValueError:
+                        published = None
+                items.append({
+                    'item_id': sidhash,
+                    'source_id': sid,
+                    'title': title,
+                    'canonical_url': canonical,
+                    'external_guid': canonical,
+                    'published_at': published.isoformat() if published else None,
+                    'collected_at': received,
+                    'fetched_at': received,
+                    'summary_raw': None,
+                    'summary_text': None,
+                    'summary_source': None,
+                    'summary_available': False,
+                    'content_html': None,
+                    'content_source': None,
+                    'content_language': 'en',
+                    'classification': None,
+                    'topics': [],
+                    'rss_media': [],
+                })
+            except (ValueError, TypeError):
+                rejected += 1
+        return items, len(nodes), rejected, {'feed_title': None, 'feed_language': 'en'}
     else:raise ValueError('unsupported_feed_format')
     items=[];rejected=0;seen=set()
     for n in nodes:
@@ -333,11 +429,21 @@ def one_request(url):
 def source_run(c,runid,source):
     sid=source['source_id'];url=source['verified_feed_url'];started=datetime.now(timezone.utc)
     status=None;size=observed=inserted=duplicates=updates=rejected=0;items=[];stage='fetch';item_index=None;feed_format=None;digest=None;payload=None
+    dom = urlsplit(url).hostname or ''
+    scope = 'sitemap' if (source.get('feed_type') == 'SITEMAP' or 'sitemap' in (urlsplit(url).path or '').lower()) else 'feed'
+    breaker_key = f'{scope}:{dom}' if dom else ''
     _source_start(c,runid,sid,started)
     try:
+        if breaker_key and hasattr(c, 'info'):
+            with psycopg.connect(DSN, autocommit=True) as cb_c:
+                cb = cb_c.execute('SELECT cooldown_until FROM source_circuit_breakers WHERE domain=%s AND cooldown_until > now()', (breaker_key,)).fetchone()
+            if cb:
+                raise ValueError(f'circuit_open:{breaker_key}')
         status,body,size,reqstart,err=one_request(url)
         if status!=200:raise ValueError(err or 'http_status')
-        stage='xml_parsing';items,observed,rejected,feed_meta=parse(body,sid,datetime.now(timezone.utc))
+        stage='xml_parsing'
+        body = _resolve_sitemap_bytes(body, one_request)
+        items,observed,rejected,feed_meta=parse(body,sid,datetime.now(timezone.utc))
         try:feed_format=ET.fromstring(body).tag.rsplit('}',1)[-1].lower()
         except Exception:feed_format='unknown'
         digest=hashlib.sha256(body).hexdigest();stage='classification'
@@ -350,7 +456,7 @@ def source_run(c,runid,source):
         stage='database_transaction'
         with c.transaction():
             for item_index,i in enumerate(items):
-                previous=c.execute('SELECT item_id,title,published_at,summary_text FROM news_items WHERE item_id=%s OR canonical_url=%s FOR UPDATE',(i['item_id'],i['canonical_url'])).fetchone()
+                previous=c.execute('SELECT item_id,title,published_at,summary FROM news_items WHERE item_id=%s OR canonical_url=%s FOR UPDATE',(i['item_id'],i['canonical_url'])).fetchone()
                 if previous:
                     if previous[0]==i['item_id'] and previous[1]==i['title'] and previous[2]==(datetime.fromisoformat(i['published_at']) if i['published_at'] else None) and previous[3]==i['summary_text']:duplicates+=1
                     else:updates+=1
@@ -359,18 +465,26 @@ def source_run(c,runid,source):
                     stage='database_transaction'
                     continue
                 stage='content_hash';item_hash=content_hash(i);stage='database_insert'
-                c.execute('''INSERT INTO news_items(item_id,source_id,title,summary,canonical_url,external_guid,published_at,collected_at,fetched_at,summary_raw,summary_text,summary_source,summary_available,content_language,adapter_type,provenance_status,content_hash,classification,taxonomy_version,topics) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'rss','COMPLETE',%s,%s,%s,%s) ON CONFLICT DO NOTHING''',(i['item_id'],sid,i['title'],i['summary_text'],i['canonical_url'],i['external_guid'],i['published_at'],i['collected_at'],i['fetched_at'],i['summary_raw'],i['summary_text'],i['summary_source'],i['summary_available'],i['content_language'],item_hash,i['classification'],i['taxonomy_version'],Jsonb(database_json(i['topics'],path='normalized_item.topics'))))
+                c.execute('''INSERT INTO news_items(item_id,source_id,title,summary,canonical_url,external_guid,published_at,collected_at,fetched_at,summary_source,summary_available,content_language,adapter_type,provenance_status,content_hash,classification,taxonomy_version) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'rss','COMPLETE',%s,%s,%s) ON CONFLICT DO NOTHING''',(i['item_id'],sid,i['title'],i['summary_text'],i['canonical_url'],i['external_guid'],i['published_at'],i['collected_at'],i['fetched_at'],i['summary_source'],i['summary_available'],i['content_language'],item_hash,i['classification'],i['taxonomy_version']))
                 if c.execute('SELECT 1 FROM news_items WHERE item_id=%s',(i['item_id'],)).fetchone():
                     c.execute('''INSERT INTO item_classifications(item_id,category_id,category_label,topics,taxonomy_version,method,confidence,reason)
                         SELECT %s,%s,%s,%s,%s,%s,%s,%s ON CONFLICT(item_id) DO NOTHING''',
                         (i['item_id'],i['category_id'],i['classification'],Jsonb(database_json(i['topics'],path='classification.topics')),i['taxonomy_version'],i['classification_method'],i['classification_confidence'],('matched: '+', '.join(i['topics'][:8])) if i['topics'] else 'no keyword matched'))
+                    for _tp in dict.fromkeys(t for t in (i['topics'] or []) if isinstance(t, str) and t.strip()):
+                        c.execute('INSERT INTO news_item_topics(item_id,topic) VALUES(%s,%s) ON CONFLICT DO NOTHING',(i['item_id'],_tp.strip()))
                     c.execute("INSERT INTO news_item_provenance(item_id,source_id,feed_url,execution_reference,evidence_status,evidence_json) VALUES(%s,%s,%s,%s,'COMPLETE',%s) ON CONFLICT(item_id) DO NOTHING",(i['item_id'],sid,url,runid,Jsonb(database_json({'http_status':status,'response_sha256':digest,'received_at':i['collected_at'],'summary_source':i['summary_source']},path='provenance_payload'))))
                     stage='content_extraction';store_content(c,i);stage='database_insert'
+                    if i.get('summary_text') is None and i.get('content_html') is None:
+                        ext_job_id = hashlib.sha256(f"{i['item_id']}|extraction".encode()).hexdigest()[:32]
+                        c.execute('''INSERT INTO enrichment_jobs(job_id,item_id,stage,status,available_at)
+                            VALUES(%s,%s,'extraction','pending',now()) ON CONFLICT(item_id,stage) DO NOTHING''', (ext_job_id, i['item_id']))
                     inserted+=1
                 else:duplicates+=1
             committed=datetime.now(timezone.utc)
             payload={'source_id':sid,'run_id':runid,'committed_at':committed.isoformat(),'item_count':inserted,'last_http_status':status,'response_sha256':digest}
-            c.execute("UPDATE sources SET last_attempt_at=%s,last_success_at=%s,last_http_status=%s,last_item_at=COALESCE((SELECT max(COALESCE(published_at,fetched_at)) FROM news_items WHERE source_id=%s),last_item_at),consecutive_failures=0,health_status='healthy',display_name=COALESCE(%s,display_name),language=COALESCE(language,%s),updated_at=now() WHERE source_id=%s",(started,committed,status,sid,feed_meta.get('feed_title'),feed_meta.get('feed_language'),sid))
+            c.execute("UPDATE sources SET last_attempt_at=%s,last_success_at=%s,last_http_status=%s,last_item_at=COALESCE((SELECT max(COALESCE(published_at,fetched_at)) FROM news_items WHERE source_id=%s),last_item_at),consecutive_failures=0,health_status=CASE WHEN COALESCE((SELECT max(published_at) FROM news_items WHERE source_id=%s),now()) < now() - interval '30 days' THEN 'stale' ELSE 'healthy' END,display_name=COALESCE(display_name,%s),language=COALESCE(language,%s),updated_at=now() WHERE source_id=%s",(started,committed,status,sid,sid,feed_meta.get('feed_title'),feed_meta.get('feed_language'),sid))
+            if breaker_key and hasattr(c, 'info'):
+                c.execute('UPDATE source_circuit_breakers SET consecutive_failures=0, cooldown_until=NULL, updated_at=now() WHERE domain=%s', (breaker_key,))
             c.execute('''UPDATE source_run_results SET http_status=%s,response_bytes=%s,observed=%s,inserted=%s,duplicates=%s,updates=%s,rejected=%s,response_sha256=%s,checkpoint_payload=%s
                 WHERE run_id=%s AND source_id=%s AND status='running' ''',(status,size,observed,inserted,duplicates,updates,rejected,digest,Jsonb(payload),runid,sid))
         stage='checkpoint'
@@ -386,7 +500,19 @@ def source_run(c,runid,source):
         error_status=_error_status(stage);error_class=type(exc).__name__;error_message=safe_message(exc)
         try:
             with c.transaction():
-                c.execute("UPDATE sources SET last_attempt_at=%s,last_http_status=%s,consecutive_failures=consecutive_failures+1,health_status=CASE WHEN consecutive_failures+1>=3 THEN 'failing' ELSE 'degraded' END,updated_at=now() WHERE source_id=%s",(started,status,sid))
+                if error_message.startswith('circuit_open:'):
+                    # Skipped due to active cooldown: record attempt timestamp without inflating failure counters
+                    c.execute("UPDATE sources SET last_attempt_at=%s,updated_at=now() WHERE source_id=%s",(started,sid))
+                else:
+                    c.execute("UPDATE sources SET last_attempt_at=%s,last_http_status=%s,consecutive_failures=consecutive_failures+1,health_status=CASE WHEN consecutive_failures+1>=3 THEN 'failing' ELSE 'degraded' END,updated_at=now() WHERE source_id=%s",(started,status,sid))
+                    if (status == 403 or 'waf_blocked' in error_message) and breaker_key:
+                        c.execute('''INSERT INTO source_circuit_breakers(domain, consecutive_failures, cooldown_until, last_error, updated_at)
+                            VALUES(%s, 1, NULL, %s, now())
+                            ON CONFLICT(domain) DO UPDATE SET
+                                consecutive_failures = source_circuit_breakers.consecutive_failures + 1,
+                                cooldown_until = CASE WHEN source_circuit_breakers.consecutive_failures + 1 >= 3 THEN now() + interval '6 hours' ELSE source_circuit_breakers.cooldown_until END,
+                                last_error = EXCLUDED.last_error,
+                                updated_at = now()''', (breaker_key, 'waf_blocked' if 'waf_blocked' in error_message else 'http_403'))
             _source_transition(c,runid,sid,status=error_status,finished=datetime.now(timezone.utc),http_status=status,size=size,observed=observed,inserted=0,duplicates=0,updates=0,rejected=rejected,error_class=error_class,error_message=error_message,error_stage=stage,diagnostic=diag,response_sha256=digest,checkpoint_payload=payload)
         except Exception as secondary:
             secondary_diag=log_failure(run_id=runid,source_id=sid,stage='error_handler',exc=secondary,field_names=('primary_exception','primary_stage'),value_types={'primary_exception':error_class,'primary_stage':stage})
