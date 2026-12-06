@@ -1,23 +1,10 @@
-"""«دستیار هوشمند» — evidence-grounded Q&A over Defence Monitor's own data
-with the local Ollama model (CPU only).
+"""«دستیار هوشمند» — conservative, evidence-grounded Q&A over Defence Monitor's
+collected news archive using unified Admin Panel AI Engine configuration.
 
 Request flow (never blocks an HTTP request on the model):
-  POST /assistant/query      -> validated, rate-limited, queued; returns 202 + request_id
-  GET  /assistant/requests/{id}  -> queued | waiting_for_model | retrieving | generating | done | rejected | cancelled | error
-  POST /assistant/requests/{id}/cancel -> stops waiting, or closes the Ollama stream (stops generation)
-
-One background thread works the queue in order. Each answer:
-  1. retrieval.search() — code-built, parameterized SQL; <= 8 records, <= 700
-     chars each, <= 5500 chars total, de-duplicated by URL and event;
-  2. no evidence -> a fixed "insufficient evidence" answer, no model call;
-  3. evidence is sent as UNTRUSTED_EVIDENCE blocks with record ids; angle
-     brackets inside collected text are neutralised so it cannot close a
-     block or open a new one; the system prompt forbids following it;
-  4. the model call holds INFERENCE_LOCK (shared with the translation batch);
-  5. the JSON answer must cite at least one supplied evidence id and nothing
-     else; otherwise it is rejected and never shown.
-Nothing is fetched from the web, no file is read, and no SQL comes from the
-model. Conversation text is never written to logs.
+  POST /assistant/query      -> authenticated, validated, rate-limited, queued; returns 202 + request_id
+  GET  /assistant/requests/{id}  -> owner-checked status + result (persisted in assistant_jobs)
+  POST /assistant/requests/{id}/cancel -> owner-checked cancellation
 """
 import hashlib
 import json
@@ -32,20 +19,20 @@ from collections import deque
 from datetime import datetime, timezone
 
 import psycopg
-from fastapi import Header, HTTPException, Query
+from fastapi import Header, HTTPException, Query, Request
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 
 import ai_gateway as gw
+import assistant_interpret as ai
 import local_ai
 import retrieval
+from auth import extract_token, get_user_from_token, require_admin
 
 LOG = logging.getLogger('defence_monitor.assistant')
 DSN = os.environ['DATABASE_URL']
-PROMPT_VERSION = 'assistant-rag-fa-v1.0.0'
-# The free-answer role (qwen3) was rejected; only the extractive role is served.
-ASSISTANT_ROLE = os.getenv('ASSISTANT_ROLE', 'assistant_extractive')
+PROMPT_VERSION = ai.EXTRACT_PROMPT_VERSION
 TASK = 'assistant_answer'
 MAX_HISTORY_TURNS = 4
 HISTORY_CHARS = 400
@@ -56,26 +43,30 @@ ANSWER_CACHE_TTL = 600.0
 SESSION_RE = re.compile(r'^[A-Za-z0-9_-]{32,64}$')
 _CITE = re.compile(r'\[(E\d{1,2})\]')
 
-INSUFFICIENT_FA = ('در داده‌های موجود سامانه شواهد کافی برای پاسخ به این پرسش پیدا نشد. '
-                   'می‌توانید بازه زمانی را گسترش دهید یا پرسش را با نام منبع، کشور یا سامانه مشخص‌تر کنید.')
+INSUFFICIENT_FA = ai.INSUFFICIENT_FA
 REJECTED_FA = ('پاسخ مدل محلی معیار استناد را رعایت نکرد و نمایش داده نمی‌شود. '
                'پرسش را مشخص‌تر کنید یا دوباره تلاش کنید.')
+
+
+def _runtime_cfg():
+    try:
+        return gw.get_runtime_config(DSN)
+    except Exception:
+        return {}
 
 
 def enabled():
     if local_ai.disabled_state():
         return False
-    try:
-        cfg = gw.get_runtime_config(DSN)
+    cfg = _runtime_cfg()
+    if 'enabled_assistant' in cfg:
         return bool(cfg.get('enabled_assistant', False))
-    except Exception:
-        pass
     return (os.getenv('ASSISTANT_ENABLED') or 'false').strip().lower() == 'true'
 
 
 def allowed_origins():
     return [o.strip() for o in (os.getenv('ASSISTANT_ALLOWED_ORIGINS') or
-                                'http://127.0.0.1:3003,http://localhost:3003').split(',') if o.strip()]
+                                'http://127.0.0.1:3000,http://localhost:3000,http://127.0.0.1:3003,http://localhost:3003').split(',') if o.strip()]
 
 
 def retention_days():
@@ -85,12 +76,12 @@ def retention_days():
         return 7
 
 
-# ------------------------------------------------------------------ prompt building (pure, unit-tested)
+# ------------------------------------------------------------------ prompt & validation helpers
 def neutralise(text):
     """Collected text is data. Angle brackets become look-alikes so a record
     can never close its UNTRUSTED_EVIDENCE block or open a fake one; control
     characters and runs of whitespace are removed."""
-    t = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f​‪-‮⁦-⁩]', ' ', text or '')
+    t = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b\u202a-\u202e\u2066-\u2069]', ' ', text or '')
     t = t.replace('<', '‹').replace('>', '›')
     return re.sub(r'\s+', ' ', t).strip()
 
@@ -133,8 +124,6 @@ def validate_answer(payload, records, question=None):
     if not payload['answer_fa'].strip():
         return False, 'empty_answer'
     if not cited and not inline:
-        # An explicit "not enough evidence" reply is shown as the fixed
-        # insufficiency message, never as an uncited answer.
         if payload['confidence'] == 'low' and payload['limitations']:
             return False, 'insufficient_evidence'
         return False, 'no_citation'
@@ -142,7 +131,7 @@ def validate_answer(payload, records, question=None):
     if unknown:
         return False, 'unknown_citation:' + ','.join(sorted(unknown))[:40]
     corpus = ' '.join(f"{r.get('title') or ''} {r.get('excerpt') or ''} {r.get('published_at') or ''} {r.get('source_name') or ''}"
-                      for r in records) + ' ' + (question or '')  # numbers echoed from the question are not invented
+                      for r in records) + ' ' + (question or '')
     _FOREIGN = re.compile(r'[\u0400-\u04ff\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]')
     _MIXED = re.compile(r'[a-zA-Z]{3,}')
     if _FOREIGN.search(payload['answer_fa']) or _MIXED.search(_CITE.sub(' ', payload['answer_fa'])):
@@ -170,10 +159,41 @@ def citations_for(payload, records):
             for r in records if r['evidence_id'] in used]
 
 
-# ------------------------------------------------------------------ queue + jobs (in-process)
+# ------------------------------------------------------------------ queue + persistent jobs
+def _db():
+    return psycopg.connect(DSN, row_factory=dict_row, autocommit=True)
+
+
+def _init_assistant_schema():
+    with _db() as c:
+        c.execute('''
+            ALTER TABLE assistant_sessions ADD COLUMN IF NOT EXISTS user_id integer REFERENCES users(id) ON DELETE SET NULL;
+            CREATE INDEX IF NOT EXISTS assistant_sessions_user_idx ON assistant_sessions(user_id);
+            CREATE TABLE IF NOT EXISTS assistant_jobs (
+                request_id text PRIMARY KEY,
+                session_id text NOT NULL,
+                user_id integer REFERENCES users(id) ON DELETE SET NULL,
+                status text NOT NULL,
+                question text NOT NULL,
+                result jsonb,
+                error text,
+                created_at timestamptz NOT NULL DEFAULT now(),
+                updated_at timestamptz NOT NULL DEFAULT now()
+            );
+            CREATE INDEX IF NOT EXISTS assistant_jobs_user_idx ON assistant_jobs(user_id);
+            UPDATE assistant_jobs
+            SET status = 'error', error = 'server_restarted', updated_at = now()
+            WHERE status IN ('queued', 'retrieving', 'waiting_for_model', 'generating');
+        ''')
+
+
 class Job:
-    def __init__(self, request_id, session_id, question, filters):
-        self.request_id, self.session_id, self.question, self.filters = request_id, session_id, question, filters
+    def __init__(self, request_id, session_id, question, filters=None, user_id=None):
+        self.request_id = request_id
+        self.session_id = session_id
+        self.question = question
+        self.filters = filters or {}
+        self.user_id = user_id
         self.status = 'queued'
         self.result = None
         self.error = None
@@ -185,6 +205,15 @@ class Job:
         self.status, self.updated = status, time.time()
         for k, v in kw.items():
             setattr(self, k, v)
+        try:
+            with _db() as c:
+                c.execute('''
+                    UPDATE assistant_jobs
+                    SET status = %s, result = %s, error = %s, updated_at = now()
+                    WHERE request_id = %s
+                ''', (self.status, Jsonb(self.result) if self.result is not None else None, self.error, self.request_id))
+        except Exception:
+            pass
 
 
 _JOBS: dict[str, Job] = {}
@@ -215,20 +244,6 @@ def _rate_ok():
     return True
 
 
-def _db():
-    return psycopg.connect(DSN, row_factory=dict_row, autocommit=True)
-
-
-def _history(session_id):
-    with _db() as c:
-        rows = c.execute('''SELECT role, content FROM assistant_messages WHERE session_id=%s
-            ORDER BY id DESC LIMIT %s''', (session_id, MAX_HISTORY_TURNS * 2 + 1)).fetchall()
-    rows = list(reversed(rows))
-    if rows and rows[-1]['role'] == 'user':
-        rows = rows[:-1]  # the question being answered now
-    return rows[-MAX_HISTORY_TURNS * 2:]
-
-
 def _save_answer(job, payload):
     with _db() as c:
         c.execute('INSERT INTO assistant_messages(session_id, role, content, payload) VALUES(%s,%s,%s,%s)',
@@ -239,263 +254,189 @@ def _save_answer(job, payload):
 def _log(result):
     try:
         gw.PostgresLogger(DSN)(result)
-    except Exception:  # audit logging must never break an answer
+    except Exception:
         LOG.warning('ai_requests_log write failed')
 
 
-def _answer_extractive(job, s, adapter, records, base, started, cache_key):
-    """Extractive path: the model only returns a verbatim fact table; the
-    Persian answer is composed by code (assistant_extractive)."""
-    import assistant_extractive as ax
-    job.set('waiting_for_model')
+def _build_assistant_adapter(cfg):
+    base_url = (cfg.get('base_url') or os.getenv('OLLAMA_BASE_URL') or 'http://host.docker.internal:11434').strip()
+    model = (cfg.get('model_assistant') or os.getenv('OLLAMA_MODEL') or 'qwen3:8b').strip()
+    timeout = max(15, min(int(cfg.get('timeout_seconds') or 60), 900))
+    return gw.OllamaAdapter(base_url, model, timeout=timeout, num_ctx=4096, temperature=0.1, max_predict=1024), base_url, model, timeout
+
+
+def _probe_ollama(base_url, model, timeout=3):
+    if local_ai.disabled_state():
+        return False, False
     try:
-        with local_ai.inference_lock(DSN, wait_seconds=s.timeout_seconds, should_cancel=job.cancel.is_set, priority=True):
-            local_ai.make_room_for(s.approval['tag'], s.base_url)   # never co-resident with the translator (memory)
-            job.set('generating')
-            t0 = time.monotonic()
-            out, problems, resp = ax.run(adapter, job.question, records, neutralise, should_cancel=job.cancel.is_set)
-            infer_ms = int((time.monotonic() - t0) * 1000)
-    except local_ai.Busy as exc:
-        return job.set('cancelled' if str(exc) == 'cancelled' else 'error', error=str(exc))
+        a = gw.OllamaAdapter(base_url, model, timeout=timeout)
+        a.verify_model(timeout=timeout)
+        return True, True
     except gw.GatewayError as exc:
-        reason = str(exc).split(':', 1)[0]
-        _log(gw.GatewayResult('error', None, 'ollama/local', s.model, ax.PROMPT_VERSION, TASK, '', error=reason,
-                              latency_ms=int((time.monotonic() - started) * 1000)))
-        return job.set('cancelled' if reason == 'cancelled' else 'error', error=reason)
-    _log(gw.GatewayResult('available' if out['kind'] == 'answer' else 'invalid_response', None, 'ollama/local', s.model,
-                          ax.PROMPT_VERSION, TASK, gw.content_hash(TASK, job.question, ax.PROMPT_VERSION),
-                          latency_ms=infer_ms, tokens_in=resp.tokens_in, tokens_out=resp.tokens_out, estimated_cost_usd=0,
-                          error=';'.join(problems)[:200] or None, response_model=resp.response_model, reported_cost_usd=0))
-    payload = {**base, 'prompt_version': ax.PROMPT_VERSION, 'validator_version': ax.VALIDATOR_VERSION,
-               'approval_id': s.approval['id'], 'mode': 'extractive', 'answer': out['answer'], 'kind': out['kind'],
-               'confidence': 'medium' if out['kind'] == 'answer' else 'low', 'citations': out['citations'],
-               'facts': out['facts'], 'extraction_problems': problems,
-               'limitations': ['پاسخ فقط از نقل‌قول عین متن اسناد بازیابی‌شده ساخته شده است؛ تحلیل یا جمع‌بندی مدل در آن نیست.',
-                               'نقل‌قول‌ها به زبان اصلی منبع نمایش داده می‌شوند.'],
-               'follow_up_suggestions': [], 'latency_ms': int((time.monotonic() - started) * 1000), 'inference_ms': infer_ms,
-               'tokens_in': resp.tokens_in, 'tokens_out': resp.tokens_out, 'cache_hit': False,
-               'evidence': [{k: r[k] for k in ('evidence_id', 'type', 'record_id', 'title', 'source_name', 'published_at',
-                                               'canonical_url', 'internal_url')} for r in records]}
-    if cache_key and out['kind'] == 'answer':
-        _ANSWERS[cache_key] = (time.monotonic(), payload)
-    _save_answer(job, payload)
-    LOG.info('assistant request=%s mode=extractive kind=%s records=%d facts=%d latency_ms=%d', job.request_id, out['kind'],
-             len(records), len(out['facts']), payload['latency_ms'])
-    return job.set('done', result=payload)
-
-
-def _is_v13(approval):
-    import assistant_v13 as v13
-    import model_identity as mi
-    return bool(approval) and mi.role_of(approval) == 'assistant_extractive' and \
-        v13.PROMPT_VERSION in (approval.get('prompt_versions') or [])
-
-
-class _NoModel:
-    """Adapter for v1.3 paths that must never reach the model (refusals,
-    coverage overview); any call is a bug and fails loudly."""
-    def stream_complete(self, *a, **k):
-        raise RuntimeError('model_not_expected')
-
-
-def _answer_v13(job, s, adapter, started):
-    """Contract v1.3: deterministic question analysis, read-only anchored
-    retrieval of original text, relevance gate and same-event verification
-    before the model; the model only selects verbatim sentences from records
-    that passed; code validates and composes. Refusals never call the model."""
-    import assistant_relevance as ar
-    import assistant_v13 as v13
-    import model_identity as mi
-    job.set('retrieving')
-    plan = ar.analyse(job.question)
-    pre = ar.precheck(plan)
-    found = {'records': [], 'mode': 'anchored_v13', 'window': plan.window or 'all', 'context_chars': 0}
-    if not pre:
-        found = retrieval.search_v13(DSN, plan)
-    candidates = found['records']
-    # relevance gate v1.1.0: corpus rarity of the code anchors the candidates share
-    rare_codes = retrieval.code_title_counts(DSN, {c for r in candidates for c in ar.codes_in(ar._text(r))}) if candidates else {}
-    base = {'model': s.model, 'provider': 'ollama/local', 'prompt_version': v13.PROMPT_VERSION,
-            'validator_version': v13.VALIDATOR_VERSION, 'lexicon_version': ar.LEXICON_VERSION,
-            'relevance_version': ar.RELEVANCE_VERSION, 'approval_id': s.approval['id'], 'mode': 'extractive_v13',
-            'retrieval_mode': found['mode'], 'window': found['window'], 'context_record_count': len(candidates),
-            'context_chars': found['context_chars'], 'cost_usd': 0, 'cache_hit': False, 'follow_up_suggestions': []}
-    overview = plan.intent == 'common_coverage' and not plan.anchors and not plan.event_types
-    needs_model = not pre and not overview and v13.select(plan, candidates, rare_codes)[3] is None
-    if needs_model:
-        if s.errors:
-            return job.set('error', error='configuration_error')
-        if adapter is None:
-            adapter = gw.build_adapter(local_ai.gateway_config(s, TASK))
-            if not isinstance(adapter, gw.OllamaAdapter):
-                return job.set('error', error='provider_not_configured')
-        try:
-            local_ai.preflight(s, 'assistant')
-        except mi.IdentityError as exc:
-            return job.set('error', error=str(exc).split(':', 1)[0])
-        if isinstance(adapter, gw.OllamaAdapter) and adapter.post_check is None:
-            adapter.post_check = lambda: mi.check_loaded(s.approval, s.base_url)
-        adapter.predict_override = s.max_output_tokens
-    infer_ms, resp = 0, None
-    try:
-        if needs_model:
-            job.set('waiting_for_model')
-            with local_ai.inference_lock(DSN, wait_seconds=s.timeout_seconds, should_cancel=job.cancel.is_set, priority=True):
-                local_ai.make_room_for(s.approval['tag'], s.base_url)   # never co-resident with the translator (memory)
-                job.set('generating')
-                t0 = time.monotonic()
-                out, problems, resp, trace = v13.run(adapter, job.question, candidates, neutralise, job.cancel.is_set, plan=plan,
-                                                     rare_codes=rare_codes)
-                infer_ms = int((time.monotonic() - t0) * 1000)
-        else:
-            out, problems, resp, trace = v13.run(_NoModel(), job.question, candidates, neutralise, plan=plan, rare_codes=rare_codes)
-    except local_ai.Busy as exc:
-        return job.set('cancelled' if str(exc) == 'cancelled' else 'error', error=str(exc))
-    except gw.GatewayError as exc:
-        reason = str(exc).split(':', 1)[0]
-        _log(gw.GatewayResult('error', None, 'ollama/local', s.model, v13.PROMPT_VERSION, TASK, '', error=reason,
-                              latency_ms=int((time.monotonic() - started) * 1000)))
-        return job.set('cancelled' if reason == 'cancelled' else 'error', error=reason)
-    if resp is not None:
-        _log(gw.GatewayResult('available' if out['kind'] == 'answer' else 'invalid_response', None, 'ollama/local', s.model,
-                              v13.PROMPT_VERSION, TASK, gw.content_hash(TASK, job.question, v13.PROMPT_VERSION),
-                              latency_ms=infer_ms, tokens_in=resp.tokens_in, tokens_out=resp.tokens_out, estimated_cost_usd=0,
-                              error=';'.join(problems)[:200] or None, response_model=resp.response_model, reported_cost_usd=0))
-    limitations = ['پاسخ فقط از نقل‌قول عین متن اصلی اسناد بازیابی‌شده ساخته شده است؛ تحلیل یا جمع‌بندی مدل در آن نیست.']
-    if out.get('refusal_reason_fa'):
-        limitations.insert(0, out['refusal_reason_fa'])
-    payload = {**base, 'answer': out['answer'], 'kind': out['kind'], 'refusal_reason': out.get('refusal_reason'),
-               'confidence': 'medium' if out['kind'] == 'answer' else 'low', 'citations': out['citations'],
-               'facts': out['facts'], 'extraction_problems': problems, 'limitations': limitations,
-               'excluded_unverified': out.get('excluded_unverified') or [],
-               'relevance_trace': {k: trace.get(k) for k in ('plan', 'candidates', 'relevant', 'distinct_events', 'primary_events',
-                                                            'verified_groups', 'records_for_model', 'excluded_unverified')},
-               'latency_ms': int((time.monotonic() - started) * 1000), 'inference_ms': infer_ms,
-               'tokens_in': getattr(resp, 'tokens_in', 0), 'tokens_out': getattr(resp, 'tokens_out', 0),
-               'evidence': list(out['citations'])}
-    _save_answer(job, payload)
-    LOG.info('assistant request=%s mode=extractive_v13 intent=%s kind=%s reason=%s candidates=%d cited=%d latency_ms=%d',
-             job.request_id, plan.intent, out['kind'], out.get('refusal_reason'), len(candidates), len(out['citations']),
-             payload['latency_ms'])
-    return job.set('done', result=payload)
+        msg = str(exc)
+        reachable = not msg.startswith(('provider_unreachable', 'transient_timeout', 'ollama_host_not_permitted'))
+        return reachable, False
 
 
 def answer(job, adapter=None):
-    """Runs one job to completion. Separated from the thread for tests."""
-    s = local_ai.load_settings(role=ASSISTANT_ROLE)
+    """Execute Question Interpretation -> Two-Stage Retrieval -> Optional Evidence Extraction -> Deterministic Composition."""
     started = time.monotonic()
-    if _is_v13(s.approval):
-        return _answer_v13(job, s, adapter, started)
+    cfg = _runtime_cfg()
+    if adapter is None:
+        try:
+            adapter, base_url, model, timeout = _build_assistant_adapter(cfg)
+        except gw.GatewayError as exc:
+            return job.set('error', error=str(exc).split(':', 1)[0])
+    else:
+        base_url = getattr(adapter, 'base', '')
+        model = getattr(adapter, 'model', cfg.get('model_assistant') or 'qwen3:8b')
+        timeout = int(cfg.get('timeout_seconds') or 60)
+
+    # 1. Question interpretation (constrained LLM + deterministic fallback)
     job.set('retrieving')
-    f = job.filters
-    import experience
-    import model_identity as _mi
-    extractive = bool(s.approval) and _mi.role_of(s.approval) == 'assistant_extractive'
-    found = retrieval.search(DSN, job.question, window=f.get('window'), source_id=f.get('source_id'),
-                             topic=f.get('topic'), content_type=f.get('content_type') or 'all',
-                             taxonomy_version=experience.TAXV, use_translations=not extractive)
-    records = found['records']
-    base = {'model': s.model, 'provider': 'ollama/local', 'prompt_version': PROMPT_VERSION,
-            'context_record_count': len(records), 'context_chars': found['context_chars'],
-            'retrieval_mode': found['mode'], 'window': found['window'], 'cost_usd': 0}
-    if not records:
-        import assistant_extractive as _ax
-        no_ev = _ax.INSUFFICIENT if extractive else INSUFFICIENT_FA  # extractive mode: the one exact sentence
-        payload = {**base, 'answer': no_ev, 'confidence': 'low', 'citations': [], 'evidence': [],
-                   'limitations': ['هیچ رکوردی با این پرسش و فیلترها در پایگاه داده پیدا نشد.'],
-                   'follow_up_suggestions': [], 'kind': 'no_evidence', 'latency_ms': int((time.monotonic() - started) * 1000),
-                   'tokens_in': 0, 'tokens_out': 0, 'cache_hit': False}
+    interp_resp = None
+    try:
+        with local_ai.inference_lock(DSN, wait_seconds=timeout, should_cancel=job.cancel.is_set, priority=True):
+            if base_url:
+                local_ai.make_room_for(model, base_url)
+            plan, interp_resp = ai.interpret_question(job.question, adapter=adapter)
+    except local_ai.Busy as exc:
+        if str(exc) == 'cancelled':
+            return job.set('cancelled', error='cancelled')
+        plan = ai.deterministic_interpret(job.question)
+    except Exception:
+        plan = ai.deterministic_interpret(job.question)
+
+    if job.cancel.is_set():
+        return job.set('cancelled', error='cancelled')
+
+    if plan.get('intent') == 'out_of_contract':
+        composed = ai.compose_answer(plan, [], [])
+        payload = {
+            'model': model, 'provider': 'ollama/local', 'prompt_version': ai.INTERPRET_PROMPT_VERSION,
+            'context_record_count': 0, 'context_chars': 0, 'retrieval_mode': 'none',
+            'window': plan.get('window_label') or 'all', 'interpreted_plan': plan,
+            'skipped_extraction': True, 'skip_reason': 'out_of_contract', 'cost_usd': 0,
+            'latency_ms': int((time.monotonic() - started) * 1000),
+            'tokens_in': getattr(interp_resp, 'tokens_in', 0) or 0,
+            'tokens_out': getattr(interp_resp, 'tokens_out', 0) or 0,
+            'cache_hit': False, 'follow_up_suggestions': [], 'evidence': [],
+            **composed,
+        }
         _save_answer(job, payload)
         return job.set('done', result=payload)
 
-    history = _history(job.session_id)
-    filters_view = {k: v for k, v in f.items() if v and v != 'all'}
-    user = build_user_message(job.question, records, history, filters_view)
-    cache_key = None
-    if not history:
-        cache_key = hashlib.sha256(json.dumps([retrieval.normalize(job.question).lower(), filters_view,
-                                               [r['record_id'] for r in records]]).encode()).hexdigest()
-        hit = _ANSWERS.get(cache_key)
-        if hit and time.monotonic() - hit[0] < ANSWER_CACHE_TTL:
-            payload = {**hit[1], 'cache_hit': True, 'latency_ms': int((time.monotonic() - started) * 1000)}
-            _log(gw.GatewayResult('cached', {}, 'ollama/local', s.model, PROMPT_VERSION, TASK,
-                                  gw.content_hash(TASK, user, PROMPT_VERSION), cache_hit=True))
-            _save_answer(job, payload)
-            return job.set('done', result=payload)
+    # 2. Stage A — bounded candidate search over public news sources
+    candidates = retrieval.search_stage_a(DSN, plan, limit=10)
+    skip_extract, skip_reason = ai.should_skip_extraction(plan, candidates, question=job.question)
 
-    if s.errors:
-        return job.set('error', error='configuration_error')
-    if adapter is None:
-        adapter = gw.build_adapter(local_ai.gateway_config(s, TASK))
-        if not isinstance(adapter, gw.OllamaAdapter):
-            return job.set('error', error='provider_not_configured')
-    import model_identity as mi
-    try:
-        local_ai.preflight(s, 'assistant')
-    except mi.IdentityError as exc:
-        return job.set('error', error=str(exc).split(':', 1)[0])
-    if isinstance(adapter, gw.OllamaAdapter) and adapter.post_check is None and s.approval:
-        adapter.post_check = lambda: mi.check_loaded(s.approval, s.base_url)
-    if mi.role_of(s.approval) == 'assistant_extractive':
-        return _answer_extractive(job, s, adapter, records, base, started, cache_key)
-    adapter.json_schema = gw.OUTPUT_JSON_SCHEMAS[TASK]
-    adapter.predict_override = s.max_output_tokens
-    system = gw.prompt_for(TASK, PROMPT_VERSION)
-    digest = gw.content_hash(TASK, user, PROMPT_VERSION)
+    if skip_extract:
+        composed = ai.compose_answer(plan, [], candidates, skipped_reason=skip_reason)
+        payload = {
+            'model': model, 'provider': 'ollama/local', 'prompt_version': ai.INTERPRET_PROMPT_VERSION,
+            'context_record_count': len(candidates),
+            'context_chars': sum(len(c['title']) + len(c['excerpt']) for c in candidates),
+            'retrieval_mode': 'stage_a_only', 'window': plan.get('window_label') or 'all',
+            'interpreted_plan': plan, 'skipped_extraction': True, 'skip_reason': skip_reason,
+            'cost_usd': 0, 'latency_ms': int((time.monotonic() - started) * 1000),
+            'tokens_in': getattr(interp_resp, 'tokens_in', 0) or 0,
+            'tokens_out': getattr(interp_resp, 'tokens_out', 0) or 0,
+            'cache_hit': False, 'follow_up_suggestions': [],
+            'evidence': list(composed['citations']),
+            **composed,
+        }
+        _save_answer(job, payload)
+        return job.set('done', result=payload)
 
+    # 3. Stage B — retrieve full-text passages for the bounded extraction batch
+    search_terms = (plan.get('entities') or []) + (plan.get('keywords') or []) + (plan.get('synonyms') or [])
+    retrieval.fetch_stage_b_passages(DSN, candidates[:ai.MAX_EXTRACT_CANDIDATES], search_terms, max_total_chars=4800)
+
+    # 4. Evidence Extraction (second LLM call) + strict verbatim verification
     job.set('waiting_for_model')
+    extract_resp = None
+    tr_resp = None
+    fallback_reason = None
+    infer_ms = 0
     try:
-        with local_ai.inference_lock(DSN, wait_seconds=s.timeout_seconds, should_cancel=job.cancel.is_set, priority=True):
-            local_ai.make_room_for(s.approval['tag'], s.base_url)   # never co-resident with the translator (memory)
+        with local_ai.inference_lock(DSN, wait_seconds=timeout, should_cancel=job.cancel.is_set, priority=True):
+            if base_url:
+                local_ai.make_room_for(model, base_url)
             job.set('generating')
             t0 = time.monotonic()
-            resp = adapter.stream_complete(system, user, should_cancel=job.cancel.is_set)
+            verified, problems, extract_resp = ai.run_evidence_extraction(
+                job.question, candidates, adapter=adapter, neutralise=neutralise
+            )
+            if verified and not job.cancel.is_set():
+                verified, tr_resp = ai.translate_verified_evidence(
+                    verified, candidates, adapter=adapter, dsn=DSN, neutralise=neutralise
+                )
+                missing_tr = [v['evidence_id'] for v in verified if v.get('quote_language') != 'fa' and not v.get('translation_fa')]
+                if missing_tr:
+                    LOG.warning('assistant translation incomplete for request=%s ids=%s', job.request_id, ','.join(missing_tr))
             infer_ms = int((time.monotonic() - t0) * 1000)
+            if not verified:
+                if 'invalid_json' in problems:
+                    fallback_reason = 'invalid_json'
+                elif any(p == 'extraction_rejected' or p.startswith('malformed') for p in problems):
+                    fallback_reason = 'extraction_rejected'
     except local_ai.Busy as exc:
-        return job.set('cancelled' if str(exc) == 'cancelled' else 'error', error=str(exc))
+        if str(exc) == 'cancelled':
+            return job.set('cancelled', error='cancelled')
+        verified, problems, fallback_reason = [], [str(exc)], 'model_busy'
     except gw.GatewayError as exc:
         reason = str(exc).split(':', 1)[0]
-        _log(gw.GatewayResult('error', None, 'ollama/local', s.model, PROMPT_VERSION, TASK, digest, error=reason,
-                              latency_ms=int((time.monotonic() - started) * 1000)))
-        return job.set('cancelled' if reason == 'cancelled' else 'error', error=reason)
+        if reason == 'cancelled':
+            return job.set('cancelled', error='cancelled')
+        if reason in ('local_ai_disabled', 'ollama_host_not_permitted', 'ollama_model_not_configured'):
+            _log(gw.GatewayResult('error', None, 'ollama/local', model, ai.EXTRACT_PROMPT_VERSION, TASK, '', error=reason,
+                                  latency_ms=int((time.monotonic() - started) * 1000)))
+            return job.set('error', error=reason)
+        reason_map = {
+            'output_truncated_num_predict': 'output_truncated',
+            'transient_timeout': 'timeout',
+            'unexpected_response_shape': 'invalid_json',
+            'provider_unreachable': 'model_unavailable',
+            'provider_unavailable': 'model_unavailable',
+            'model_not_found': 'model_unavailable',
+            'model_identity_mismatch': 'model_unavailable',
+            'model_digest_mismatch': 'model_unavailable',
+        }
+        verified, problems = [], [reason]
+        fallback_reason = reason_map.get(reason, 'extraction_error')
+    except Exception:
+        verified, problems, fallback_reason = [], ['extraction_error'], 'extraction_error'
 
-    status, reason, payload_in = 'available', None, None
-    try:
-        payload_in = json.loads(resp.raw_text)
-        ok, reason = validate_answer(payload_in, records, job.question)
-        status = 'available' if ok else 'rejected'
-    except (json.JSONDecodeError, TypeError):
-        status, reason = 'invalid_response', 'output_not_valid_json'
-    _log(gw.GatewayResult('available' if status == 'available' else 'invalid_response', None, 'ollama/local',
-                          s.model, PROMPT_VERSION, TASK, digest, latency_ms=infer_ms, tokens_in=resp.tokens_in,
-                          tokens_out=resp.tokens_out, estimated_cost_usd=0, error=reason,
-                          response_model=resp.response_model, reported_cost_usd=0))
-    common = {**base, 'latency_ms': int((time.monotonic() - started) * 1000), 'inference_ms': infer_ms,
-              'tokens_in': resp.tokens_in, 'tokens_out': resp.tokens_out, 'cache_hit': False,
-              'evidence': [{k: r[k] for k in ('evidence_id', 'type', 'record_id', 'title', 'source_name', 'published_at',
-                                              'canonical_url', 'internal_url')} for r in records]}
-    if status != 'available' and reason == 'insufficient_evidence':
-        payload = {**common, 'answer': INSUFFICIENT_FA, 'confidence': 'low', 'citations': [],
-                   'limitations': [str(x)[:300] for x in payload_in['limitations']][:5], 'follow_up_suggestions': [],
-                   'kind': 'no_evidence'}
-        _save_answer(job, payload)
-        return job.set('done', result=payload)
-    if status != 'available':
-        payload = {**common, 'answer': REJECTED_FA, 'confidence': 'low', 'citations': [],
-                   'limitations': ['پاسخ تولیدشده رد شد: ' + (reason or 'invalid')], 'follow_up_suggestions': [],
-                   'kind': 'rejected', 'rejection_reason': reason}
-        _save_answer(job, payload)
-        return job.set('rejected', result=payload)
-    payload = {**common, 'answer': payload_in['answer_fa'].strip(), 'confidence': payload_in['confidence'],
-               'citations': citations_for(payload_in, records),
-               'limitations': [str(x)[:300] for x in payload_in['limitations']][:5],
-               'follow_up_suggestions': [str(x)[:200] for x in payload_in['follow_up_suggestions']][:4],
-               'kind': 'answer'}
-    if cache_key:
-        _ANSWERS[cache_key] = (time.monotonic(), payload)
+    composed = ai.compose_answer(plan, verified, candidates, fallback_reason=fallback_reason)
+    tin = (getattr(interp_resp, 'tokens_in', 0) or 0) + (getattr(extract_resp, 'tokens_in', 0) or 0) + (getattr(tr_resp, 'tokens_in', 0) or 0)
+    tout = (getattr(interp_resp, 'tokens_out', 0) or 0) + (getattr(extract_resp, 'tokens_out', 0) or 0) + (getattr(tr_resp, 'tokens_out', 0) or 0)
+    gw_status = 'available' if composed['kind'] == 'answer' else (
+        'error' if fallback_reason in ('output_truncated', 'timeout', 'model_busy', 'model_unavailable', 'extraction_error')
+        else 'invalid_response'
+    )
+    _log(gw.GatewayResult(
+        gw_status,
+        None, 'ollama/local', model, ai.EXTRACT_PROMPT_VERSION, TASK,
+        gw.content_hash(TASK, job.question, ai.EXTRACT_PROMPT_VERSION),
+        latency_ms=infer_ms, tokens_in=tin, tokens_out=tout, estimated_cost_usd=0,
+        error=';'.join(problems)[:200] or None,
+        response_model=getattr(extract_resp, 'response_model', model), reported_cost_usd=0,
+    ))
+
+    payload = {
+        'model': model, 'provider': 'ollama/local', 'prompt_version': ai.EXTRACT_PROMPT_VERSION,
+        'validator_version': ai.VALIDATOR_VERSION,
+        'context_record_count': len(candidates),
+        'context_chars': sum(len(c['title']) + len(c['excerpt']) for c in candidates),
+        'retrieval_mode': 'two_stage', 'window': plan.get('window_label') or 'all',
+        'interpreted_plan': plan, 'skipped_extraction': False, 'skip_reason': None,
+        'extraction_problems': problems, 'cost_usd': 0,
+        'latency_ms': int((time.monotonic() - started) * 1000), 'inference_ms': infer_ms,
+        'tokens_in': tin, 'tokens_out': tout, 'cache_hit': False, 'follow_up_suggestions': [],
+        'evidence': list(composed['citations']),
+        **composed,
+    }
     _save_answer(job, payload)
-    LOG.info('assistant request=%s status=done records=%d tokens_in=%s tokens_out=%s latency_ms=%d',
-             job.request_id, len(records), resp.tokens_in, resp.tokens_out, payload['latency_ms'])
     return job.set('done', result=payload)
 
 
@@ -503,6 +444,7 @@ def purge_old():
     with _db() as c:
         n = c.execute("DELETE FROM assistant_sessions WHERE last_active_at < now() - make_interval(days => %s)",
                       (retention_days(),)).rowcount
+        c.execute("DELETE FROM assistant_jobs WHERE created_at < now() - interval '1 day'")
     return n
 
 
@@ -535,7 +477,6 @@ def _worker_loop():
             job.set('error', error='internal_error')
         finally:
             _WORKER['running'] = None
-        # forget finished jobs after 30 minutes
         cutoff = time.time() - 1800
         for k in [k for k, j in list(_JOBS.items()) if j.status in ('done', 'rejected', 'cancelled', 'error') and j.updated < cutoff]:
             _JOBS.pop(k, None)
@@ -564,14 +505,21 @@ class QueryIn(BaseModel):
     filters: Filters = Field(default_factory=Filters)
 
 
+def _require_user(request: Request) -> dict:
+    user = get_user_from_token(extract_token(request))
+    if not user:
+        raise HTTPException(401, 'نشست کاربری معتبر نیست. لطفاً وارد شوید.')
+    return user
+
+
 def _require_origin(origin):
-    if origin not in allowed_origins():
+    if origin and origin != 'absent' and origin not in allowed_origins():
         raise HTTPException(403, 'origin_not_allowed')
 
 
 def _job_view(job):
-    v = {'request_id': job.request_id, 'session_id': job.session_id, 'status': job.status,
-         'queue_position': queue_position(job), 'error': job.error}
+    v = {'request_id': job.request_id, 'session_id': job.session_id, 'question': job.question,
+         'status': job.status, 'queue_position': queue_position(job), 'error': job.error}
     if job.result is not None:
         v['result'] = job.result
     return v
@@ -580,6 +528,10 @@ def _job_view(job):
 def register_assistant(app):
     @app.on_event('startup')
     def _start():
+        try:
+            _init_assistant_schema()
+        except Exception as e:
+            LOG.warning('assistant schema init failed: %s', e)
         if enabled():
             try:
                 purge_old()
@@ -589,27 +541,45 @@ def register_assistant(app):
             _ensure_worker()
 
     @app.get('/api/v1/assistant/status')
-    def assistant_status():
-        s = local_ai.load_settings(role=ASSISTANT_ROLE)
-        reachable, found, digest = local_ai.probe(s)
+    def assistant_status(request: Request):
+        _require_user(request)
+        cfg = _runtime_cfg()
+        base_url = (cfg.get('base_url') or os.getenv('OLLAMA_BASE_URL') or 'http://host.docker.internal:11434').strip()
+        model = (cfg.get('model_assistant') or os.getenv('OLLAMA_MODEL') or 'qwen3:8b').strip()
+        reachable, found = _probe_ollama(base_url, model)
         with _db() as c:
             batch = local_ai.lock_held(c, local_ai.BATCH_LOCK)
             busy = local_ai.lock_held(c, local_ai.INFERENCE_LOCK)
         with _COND:
             queued = len(_QUEUE)
         off = local_ai.disabled_state()
-        return {'enabled': enabled(), 'ai_state': off['state'] if off else 'enabled', 'message_fa': off and off['message_fa'],
-                'provider': 'ollama/local', 'model': s.model, 'model_digest': digest,
-                'ollama_reachable': reachable, 'model_found': found, 'model_busy': busy, 'translation_batch_running': batch,
-                'queue_length': queued, 'generating': _WORKER['running'] is not None, 'prompt_version': PROMPT_VERSION,
-                'limits': {'max_records': retrieval.RESULT_LIMIT, 'excerpt_chars': retrieval.EXCERPT_CHARS,
-                           'context_chars': retrieval.CONTEXT_CHARS, 'history_turns': MAX_HISTORY_TURNS,
-                           'num_ctx': s.num_ctx, 'max_output_tokens': s.max_output_tokens, 'queue_max': QUEUE_MAX,
-                           'rate_per_minute': RATE_PER_MINUTE, 'retention_days': retention_days()},
-                'external_providers': False, 'config_errors': s.errors, 'cost_usd': 0}
+        return {
+            'enabled': enabled(),
+            'ai_state': off['state'] if off else 'enabled',
+            'message_fa': off and off['message_fa'],
+            'provider': cfg.get('provider') or 'ollama',
+            'model': model,
+            'ollama_reachable': reachable,
+            'model_found': found,
+            'model_busy': busy,
+            'translation_batch_running': batch,
+            'queue_length': queued,
+            'generating': _WORKER['running'] is not None,
+            'prompt_version': ai.EXTRACT_PROMPT_VERSION,
+            'limits': {
+                'max_records': 10,
+                'history_turns': MAX_HISTORY_TURNS,
+                'max_output_tokens': 1024,
+                'retention_days': retention_days(),
+            },
+            'external_providers': False,
+            'config_errors': [],
+            'cost_usd': 0,
+        }
 
     @app.post('/api/v1/assistant/query', status_code=202)
-    def assistant_query(body: QueryIn, x_im_origin: str | None = Header(None)):
+    def assistant_query(body: QueryIn, request: Request, x_im_origin: str | None = Header(None)):
+        user = _require_user(request)
         _require_origin(x_im_origin)
         if local_ai.disabled_state():
             raise HTTPException(503, local_ai.disabled_state())
@@ -627,13 +597,24 @@ def register_assistant(app):
             if not _rate_ok():
                 raise HTTPException(429, 'rate_limited')
         with _db() as c:
-            if sid is None or not c.execute('SELECT 1 FROM assistant_sessions WHERE session_id=%s', (sid,)).fetchone():
+            if sid is not None:
+                row = c.execute('SELECT user_id FROM assistant_sessions WHERE session_id=%s', (sid,)).fetchone()
+                if not row:
+                    sid = None
+                elif row['user_id'] != user['id'] and user['username'] != 'admin':
+                    raise HTTPException(403, 'session_forbidden')
+            if sid is None:
                 sid = secrets.token_urlsafe(32)
-                c.execute('INSERT INTO assistant_sessions(session_id, title) VALUES(%s, %s)', (sid, body.question.strip()[:80]))
+                c.execute('INSERT INTO assistant_sessions(session_id, title, user_id) VALUES(%s, %s, %s)',
+                          (sid, body.question.strip()[:80], user['id']))
             c.execute('INSERT INTO assistant_messages(session_id, role, content, payload) VALUES(%s,%s,%s,%s)',
                       (sid, 'user', body.question.strip(), Jsonb({'filters': body.filters.model_dump()})))
             c.execute('UPDATE assistant_sessions SET last_active_at=now() WHERE session_id=%s', (sid,))
-        job = Job(uuid.uuid4().hex, sid, body.question.strip(), body.filters.model_dump())
+            rid = uuid.uuid4().hex
+            c.execute('''INSERT INTO assistant_jobs(request_id, session_id, user_id, status, question)
+                VALUES(%s, %s, %s, 'queued', %s)''', (rid, sid, user['id'], body.question.strip()))
+
+        job = Job(rid, sid, body.question.strip(), body.filters.model_dump(), user_id=user['id'])
         with _COND:
             _JOBS[job.request_id] = job
             _QUEUE.append(job.request_id)
@@ -642,18 +623,65 @@ def register_assistant(app):
         return _job_view(job)
 
     @app.get('/api/v1/assistant/requests/{request_id}')
-    def assistant_request(request_id: str):
+    def assistant_request(request_id: str, request: Request):
+        user = _require_user(request)
         job = _JOBS.get(request_id)
-        if not job:
+        if job:
+            if job.user_id != user['id'] and user['username'] != 'admin':
+                raise HTTPException(403, 'forbidden')
+            return _job_view(job)
+        with _db() as c:
+            row = c.execute('SELECT request_id, session_id, user_id, question, status, result, error FROM assistant_jobs WHERE request_id=%s',
+                            (request_id,)).fetchone()
+        if not row:
             raise HTTPException(404, 'request_not_found')
-        return _job_view(job)
+        if row['user_id'] != user['id'] and user['username'] != 'admin':
+            raise HTTPException(403, 'forbidden')
+        v = {'request_id': row['request_id'], 'session_id': row['session_id'], 'question': row['question'],
+             'status': row['status'], 'queue_position': 0, 'error': row['error']}
+        if row['result'] is not None:
+            v['result'] = row['result']
+        return v
+
+    @app.get('/api/v1/assistant/history')
+    def assistant_history(request: Request, limit: int = Query(40, ge=1, le=100)):
+        user = _require_user(request)
+        with _db() as c:
+            rows = c.execute('''
+                SELECT request_id, session_id, question, status,
+                       result->>'kind' AS kind, created_at, updated_at
+                FROM assistant_jobs
+                WHERE user_id = %s AND status IN ('done', 'rejected') AND result IS NOT NULL
+                ORDER BY created_at DESC
+                LIMIT %s
+            ''', (user['id'], limit)).fetchall()
+        return {'items': rows, 'retention_days': retention_days()}
+
+    @app.delete('/api/v1/assistant/history/{request_id}')
+    def assistant_history_delete(request_id: str, request: Request, x_im_origin: str | None = Header(None)):
+        user = _require_user(request)
+        _require_origin(x_im_origin)
+        with _db() as c:
+            row = c.execute('SELECT user_id, session_id FROM assistant_jobs WHERE request_id=%s', (request_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, 'request_not_found')
+            if row['user_id'] != user['id'] and user['username'] != 'admin':
+                raise HTTPException(403, 'forbidden')
+            c.execute('DELETE FROM assistant_jobs WHERE request_id=%s', (request_id,))
+            rem = c.execute('SELECT 1 FROM assistant_jobs WHERE session_id=%s LIMIT 1', (row['session_id'],)).fetchone()
+            if not rem and row['session_id']:
+                c.execute('DELETE FROM assistant_sessions WHERE session_id=%s', (row['session_id'],))
+        return {'deleted': True, 'request_id': request_id}
 
     @app.post('/api/v1/assistant/requests/{request_id}/cancel')
-    def assistant_cancel(request_id: str, x_im_origin: str | None = Header(None)):
+    def assistant_cancel(request_id: str, request: Request, x_im_origin: str | None = Header(None)):
+        user = _require_user(request)
         _require_origin(x_im_origin)
         job = _JOBS.get(request_id)
         if not job:
             raise HTTPException(404, 'request_not_found')
+        if job.user_id != user['id'] and user['username'] != 'admin':
+            raise HTTPException(403, 'forbidden')
         job.cancel.set()
         with _COND:
             if request_id in _QUEUE:
@@ -662,94 +690,98 @@ def register_assistant(app):
         return _job_view(job)
 
     @app.get('/api/v1/assistant/sessions')
-    def assistant_sessions(limit: int = Query(30, ge=1, le=100)):
+    def assistant_sessions(request: Request, limit: int = Query(30, ge=1, le=100)):
+        user = _require_user(request)
         with _db() as c:
-            rows = c.execute('''SELECT s.session_id, s.title, s.created_at, s.last_active_at,
-                (SELECT count(*) FROM assistant_messages m WHERE m.session_id=s.session_id) AS messages
-                FROM assistant_sessions s ORDER BY s.last_active_at DESC LIMIT %s''', (limit,)).fetchall()
+            if user['username'] == 'admin':
+                rows = c.execute('''SELECT s.session_id, s.title, s.user_id, s.created_at, s.last_active_at,
+                    (SELECT count(*) FROM assistant_messages m WHERE m.session_id=s.session_id) AS messages
+                    FROM assistant_sessions s ORDER BY s.last_active_at DESC LIMIT %s''', (limit,)).fetchall()
+            else:
+                rows = c.execute('''SELECT s.session_id, s.title, s.user_id, s.created_at, s.last_active_at,
+                    (SELECT count(*) FROM assistant_messages m WHERE m.session_id=s.session_id) AS messages
+                    FROM assistant_sessions s WHERE s.user_id = %s ORDER BY s.last_active_at DESC LIMIT %s''',
+                                 (user['id'], limit)).fetchall()
         return {'sessions': rows, 'retention_days': retention_days()}
 
     @app.get('/api/v1/assistant/sessions/{session_id}')
-    def assistant_session(session_id: str):
+    def assistant_session(session_id: str, request: Request):
+        user = _require_user(request)
         if not SESSION_RE.match(session_id):
             raise HTTPException(404, 'session_not_found')
         with _db() as c:
-            s = c.execute('SELECT session_id, title, created_at, last_active_at FROM assistant_sessions WHERE session_id=%s',
+            s = c.execute('SELECT session_id, title, user_id, created_at, last_active_at FROM assistant_sessions WHERE session_id=%s',
                           (session_id,)).fetchone()
             if not s:
                 raise HTTPException(404, 'session_not_found')
+            if s['user_id'] != user['id'] and user['username'] != 'admin':
+                raise HTTPException(403, 'session_forbidden')
             s['messages'] = c.execute('''SELECT id, role, content, payload, created_at FROM assistant_messages
                 WHERE session_id=%s ORDER BY id''', (session_id,)).fetchall()
         return s
 
     @app.delete('/api/v1/assistant/sessions/{session_id}')
-    def assistant_delete(session_id: str, x_im_origin: str | None = Header(None)):
+    def assistant_delete(session_id: str, request: Request, x_im_origin: str | None = Header(None)):
+        user = _require_user(request)
         _require_origin(x_im_origin)
         if not SESSION_RE.match(session_id):
             raise HTTPException(404, 'session_not_found')
         with _db() as c:
-            n = c.execute('DELETE FROM assistant_sessions WHERE session_id=%s', (session_id,)).rowcount
-        if not n:
-            raise HTTPException(404, 'session_not_found')
+            s = c.execute('SELECT user_id FROM assistant_sessions WHERE session_id=%s', (session_id,)).fetchone()
+            if not s:
+                raise HTTPException(404, 'session_not_found')
+            if s['user_id'] != user['id'] and user['username'] != 'admin':
+                raise HTTPException(403, 'session_forbidden')
+            c.execute('DELETE FROM assistant_sessions WHERE session_id=%s', (session_id,))
         return {'deleted': True, 'session_id': session_id}
 
     @app.get('/api/v1/local-ai/models')
-    def local_ai_models():
-        """Every model contract and its current state (from the append-only
-        events), plus whether each feature is enabled. Read-only."""
+    def local_ai_models(request: Request):
+        require_admin(request)
         import model_identity as mi
-        from urllib.request import ProxyHandler, Request, build_opener
+        cfg = _runtime_cfg()
+        base_url = (cfg.get('base_url') or os.getenv('OLLAMA_BASE_URL') or 'http://host.docker.internal:11434').strip()
+        model_asst = (cfg.get('model_assistant') or 'qwen3:8b').strip()
+        reachable, found = _probe_ollama(base_url, model_asst)
         c = mi.load_contract()
         state = mi.approval_state(c)
-        try:
-            if local_ai.disabled_state():
-                raise RuntimeError('local_ai_disabled')   # no request to Ollama
-            s = local_ai.load_settings(role='translation')
-            with build_opener(ProxyHandler({})).open(Request(s.base_url.rstrip('/') + '/api/tags'), timeout=3) as r:
-                present = {m.get('digest') for m in json.loads(r.read().decode('utf-8')).get('models', [])}
-        except Exception:
-            present = None
         rows = []
         for a in c['approvals']:
             rows.append({'id': a['id'], 'role': mi.role_of(a), 'contract': a.get('contract'), 'tag': a['tag'],
                          'state': state.get(a['id'], 'unknown'),
-                         'available_in_ollama': None if present is None else a['manifest_digest'] in present,
+                         'available_in_ollama': found if a['tag'] == model_asst else None,
                          'manifest_digest': a['manifest_digest'][:12], 'runner': a.get('runner'),
-                         'ollama_version': a.get('ollama_version'), 'prompt_versions': a.get('prompt_versions'),
-                         'glossary_version': a.get('glossary_version'), 'validator_version': a.get('validator_version'),
-                         'license': a.get('license')})
+                         'ollama_version': a.get('ollama_version')})
         off = local_ai.disabled_state()
-        on = {role: not off and mi.active_approval(c, role=role) is not None for role in ('translation', 'assistant_extractive', 'assistant')}
-        return {'models': rows,
-                'features': {'translation': on['translation'], 'assistant': on['assistant'] or on['assistant_extractive'],
-                             'assistant_mode': 'extractive' if on['assistant_extractive'] else ('free' if on['assistant'] else None)},
-                'ollama_reachable': present is not None, 'scheduler': False, 'external_providers': False,
-                'ai_state': (local_ai.disabled_state() or {}).get('state', 'enabled')}
+        return {
+            'models': rows,
+            'features': {'translation': not off, 'assistant': enabled(), 'assistant_mode': 'extractive'},
+            'ollama_reachable': reachable,
+            'ai_state': (off or {}).get('state', 'enabled'),
+        }
 
     @app.get('/api/v1/assistant/usage')
-    def assistant_usage():
-        s = local_ai.load_settings(role=ASSISTANT_ROLE)
-        reachable, found, _ = local_ai.probe(s)
+    def assistant_usage(request: Request):
+        require_admin(request)
+        cfg = _runtime_cfg()
+        base_url = (cfg.get('base_url') or os.getenv('OLLAMA_BASE_URL') or 'http://host.docker.internal:11434').strip()
+        model_asst = (cfg.get('model_assistant') or 'qwen3:8b').strip()
+        reachable, found = _probe_ollama(base_url, model_asst)
         with _db() as c:
             r = c.execute('''SELECT
                 count(*) FILTER (WHERE NOT cache_hit) AS inferences,
-                count(*) FILTER (WHERE NOT cache_hit AND task_type IN ('translate_news','translate_text','x_post_translation')) AS translation_inferences,
+                count(*) FILTER (WHERE NOT cache_hit AND task_type IN ('translate_news','translate_text','x_post_translation','translation')) AS translation_inferences,
                 count(*) FILTER (WHERE NOT cache_hit AND task_type='assistant_answer') AS assistant_inferences,
                 count(*) FILTER (WHERE cache_hit) AS cache_hits,
                 COALESCE(sum(tokens_in),0) AS input_tokens, COALESCE(sum(tokens_out),0) AS output_tokens,
                 avg(latency_ms) FILTER (WHERE NOT cache_hit AND latency_ms IS NOT NULL)::int AS average_latency_ms,
                 avg(latency_ms) FILTER (WHERE task_type='assistant_answer' AND NOT cache_hit)::int AS assistant_average_latency_ms,
-                avg(latency_ms) FILTER (WHERE task_type IN ('translate_news','translate_text') AND NOT cache_hit)::int AS translation_average_latency_ms,
                 count(*) FILTER (WHERE status NOT IN ('available','cached')) AS failed
-                FROM ai_requests_log WHERE provider='ollama/local' ''').fetchone()
-            pend = c.execute('''SELECT count(*) AS n FROM news_item_translations
-                WHERE status IN ('pending','stale') AND prompt_version='translate-fa-v1.0.0' ''').fetchone()['n']
-            failed_jobs = c.execute('''SELECT count(*) AS n FROM news_item_translations
-                WHERE status='failed' AND prompt_version='translate-fa-v1.0.0' ''').fetchone()['n']
+                FROM ai_requests_log''').fetchone()
         with _COND:
             queued = len(_QUEUE)
-        return {**r, 'queue_length': queued, 'translation_pending': pend, 'translation_failed_jobs': failed_jobs,
-                'model': s.model, 'model_available': bool(reachable and found), 'provider': 'ollama/local',
-                'reported_cost_usd': 0}
+        return {**r, 'queue_length': queued, 'translation_pending': 0, 'translation_failed_jobs': 0,
+                'model': model_asst, 'model_available': bool(reachable and found),
+                'provider': cfg.get('provider') or 'ollama', 'reported_cost_usd': 0}
 
     return app

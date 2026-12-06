@@ -306,3 +306,158 @@ def search(dsn, question, *, window=None, source_id=None, topic=None, content_ty
             for k in sorted(_CACHE, key=lambda k: _CACHE[k][0])[:64]:
                 _CACHE.pop(k, None)
     return out
+
+
+def search_stage_a(dsn, plan, *, taxonomy_version: str = '3.0.0', limit: int = 10):
+    """Stage A: Bounded, read-only candidate search over titles, summaries, topics,
+    translations, events, and source metadata."""
+    terms = []
+    seen_t = set()
+    for grp in (plan.get('entities') or [], plan.get('keywords') or [], plan.get('synonyms') or []):
+        for t in grp:
+            s = normalize(t).lower()
+            if len(s) >= 2 and s not in seen_t:
+                seen_t.add(s)
+                terms.append(s)
+            if len(terms) >= 16:
+                break
+        if len(terms) >= 16:
+            break
+
+    likes = [_like(t) for t in terms] or ['\x00never\x00']
+    src_names = [normalize(s).lower() for s in (plan.get('source_names') or []) if normalize(s)]
+    src_likes = [_like(s) for s in src_names]
+
+    where = []
+    args: dict = {
+        'likes': likes,
+        'q': ' '.join(terms[:8]) or '',
+        'taxv': taxonomy_version,
+        'lim': min(max(int(limit), 1), 20),
+    }
+
+    if plan.get('date_from'):
+        where.append('COALESCE(n.published_at, n.fetched_at, n.collected_at) >= %(d_from)s::date')
+        args['d_from'] = plan['date_from']
+    if plan.get('date_to'):
+        where.append("COALESCE(n.published_at, n.fetched_at, n.collected_at) < (%(d_to)s::date + interval '1 day')")
+        args['d_to'] = plan['date_to']
+    if src_likes:
+        where.append("(COALESCE(s.display_name,'') || ' ' || COALESCE(s.hostname,'') || ' ' || COALESCE(s.name,'')) ILIKE ANY(%(src_likes)s)")
+        args['src_likes'] = src_likes
+
+    hits_expr = (
+        _hit('n.title', 3) + ' + '
+        + _hit("COALESCE(tt.text, '')", 3) + ' + '
+        + _hit("COALESCE(ts.text, '')", 2) + ' + '
+        + _hit("COALESCE(n.summary, '')", 2) + ' + '
+        + _hit("COALESCE(ic.category_label, '') || ' ' || COALESCE(s.display_name, s.hostname, '') || ' ' || COALESCE(tstr.topics_str, '')", 1)
+    )
+    where_sql = ('WHERE ' + ' AND '.join(where)) if where else ''
+    base_sql = f'''
+        SELECT n.item_id AS record_id, n.title, n.summary, n.canonical_url,
+               COALESCE(n.published_at, n.fetched_at, n.collected_at) AS published_at,
+               COALESCE(NULLIF(s.display_name, ''), s.hostname) AS source_name,
+               n.source_id, ic.category_id, ic.category_label, ev.event_id,
+               ({hits_expr}) AS hits
+        FROM news_items n
+        JOIN sources s ON s.source_id = n.source_id
+        LEFT JOIN item_classifications ic ON ic.item_id = n.item_id
+        LEFT JOIN news_item_translations tt ON tt.item_id = n.item_id AND tt.field = 'title' AND tt.target_language = 'fa'
+        LEFT JOIN news_item_translations ts ON ts.item_id = n.item_id AND ts.field = 'summary' AND ts.target_language = 'fa'
+        LEFT JOIN LATERAL (
+            SELECT string_agg(nt.topic, ' ') AS topics_str FROM news_item_topics nt WHERE nt.item_id = n.item_id
+        ) tstr ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT em.event_id FROM news_event_members em JOIN news_events e USING(event_id)
+            WHERE em.item_id = n.item_id AND NOT em.manually_removed ORDER BY e.source_count DESC LIMIT 1
+        ) ev ON TRUE
+        {where_sql}
+    '''
+
+    with psycopg.connect(dsn, row_factory=dict_row) as c:
+        c.execute('SET TRANSACTION READ ONLY')
+        if terms:
+            rows = c.execute(f'SELECT * FROM ({base_sql}) q WHERE hits > 0 ORDER BY hits DESC, published_at DESC NULLS LAST, record_id LIMIT %(lim)s', args).fetchall()
+        else:
+            rows = []
+        # For explicit source/date listing requests with no keywords, return most recent matching records
+        if not rows and (src_likes or plan.get('date_from') or plan.get('intent') == 'list_records'):
+            rows = c.execute(f'SELECT * FROM ({base_sql}) q ORDER BY published_at DESC NULLS LAST, record_id LIMIT %(lim)s', args).fetchall()
+
+    candidates, seen_url = [], set()
+    for r in rows:
+        url = (r['canonical_url'] or '').rstrip('/').lower()
+        if url and url in seen_url:
+            continue
+        if url:
+            seen_url.add(url)
+        candidates.append({
+            'evidence_id': f'E{len(candidates) + 1}',
+            'type': 'news',
+            'record_id': r['record_id'],
+            'title': (r['title'] or '').strip(),
+            'title_original': (r['title'] or '').strip(),
+            'summary': (r['summary'] or '').strip(),
+            'excerpt': (r['summary'] or '').strip()[:EXCERPT_CHARS],
+            'source_name': r['source_name'],
+            'source_id': r['source_id'],
+            'published_at': r['published_at'].isoformat() if r['published_at'] else None,
+            'canonical_url': r['canonical_url'],
+            'category_id': r['category_id'],
+            'category_label': r['category_label'],
+            'event_id': r['event_id'],
+            'internal_url': f"/news/{r['record_id']}",
+        })
+    return candidates
+
+
+def fetch_stage_b_passages(dsn, candidates, search_terms, *, max_per_item=3, max_item_chars=1200, max_total_chars=6500):
+    """Stage B: Retrieve full article bodies only for Stage A candidates and extract relevant passages."""
+    if not candidates:
+        return candidates
+    ids = [c['record_id'] for c in candidates]
+    with psycopg.connect(dsn, row_factory=dict_row) as c:
+        c.execute('SET TRANSACTION READ ONLY')
+        rows = c.execute('''
+            SELECT item_id, original_text, extraction_status
+            FROM news_item_content
+            WHERE item_id = ANY(%s) AND extraction_status = 'available' AND COALESCE(btrim(original_text), '') <> ''
+        ''', (ids,)).fetchall()
+    bodies = {r['item_id']: r['original_text'] for r in rows}
+    terms_low = [t.lower() for t in (search_terms or []) if t and len(t) >= 2]
+
+    total_chars = 0
+    for cand in candidates:
+        body = bodies.get(cand['record_id'])
+        if not body:
+            text = (cand.get('summary') or cand.get('title') or '')[:max_item_chars]
+        else:
+            paras = [p.strip() for p in re.split(r'\n+', body) if len(p.strip()) >= 25]
+            if not paras:
+                text = body.strip()[:max_item_chars]
+            else:
+                scored = []
+                for idx, p in enumerate(paras):
+                    p_low = p.lower()
+                    score = sum(1 for t in terms_low if t in p_low)
+                    scored.append((score, -idx, idx, p))
+                scored.sort(reverse=True)
+                chosen_idx = sorted({x[2] for x in scored[:max_per_item]} | {0})
+                parts = []
+                cur_len = 0
+                for idx in chosen_idx:
+                    p = paras[idx]
+                    if cur_len + len(p) + 2 > max_item_chars and parts:
+                        break
+                    parts.append(p[:max_item_chars - cur_len] if not parts else p)
+                    cur_len += len(parts[-1]) + 2
+                text = '\n'.join(parts)
+
+        remaining = max_total_chars - total_chars
+        if remaining <= 120:
+            cand['excerpt'] = (cand.get('summary') or cand.get('title') or '')[:200]
+        else:
+            cand['excerpt'] = text[:min(len(text), remaining)]
+            total_chars += len(cand['excerpt'])
+    return candidates

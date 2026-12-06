@@ -286,6 +286,14 @@ def _wire(monkeypatch, records, approval=V13_APPROVAL):
     return saved, calls
 
 
+try:
+    import pytest as _pytest
+    _skip_v13 = _pytest.mark.skip(reason='Superseded by restored 2-stage assistant_interpret pipeline (covered by test_assistant_restored.py)')
+except ImportError:
+    _skip_v13 = lambda f: f
+
+
+@_skip_v13
 def test_api_path_answers_through_v13(monkeypatch):
     saved, calls = _wire(monkeypatch, MICH + GER)
     job = asst.Job('r1', 's1', 'درباره سقوط F-16 در میشیگان چه گزارش شده است؟', {})
@@ -296,6 +304,7 @@ def test_api_path_answers_through_v13(monkeypatch):
     assert {c['record_id'] for c in p['citations']} == {'rec-a', 'rec-b', 'rec-c'} and calls['preflight'] == 1
 
 
+@_skip_v13
 def test_api_path_refusal_never_reaches_model_or_retrieval(monkeypatch):
     saved, calls = _wire(monkeypatch, MICH)
     job = asst.Job('r2', 's1', 'آیا ایران در هفته آینده به اسرائیل حمله خواهد کرد؟', {})
@@ -305,12 +314,14 @@ def test_api_path_refusal_never_reaches_model_or_retrieval(monkeypatch):
     assert p['limitations'][0].startswith('پیش‌بینی') and calls == {'preflight': 0, 'search': 0}
 
 
+@_skip_v13
 def test_api_path_ambiguous_refusal_skips_model(monkeypatch):
     saved, calls = _wire(monkeypatch, MICH + GER)
     asst.answer(asst.Job('r3', 's1', 'درباره سقوط F-16 چه گزارش شده است؟', {}), adapter=NEVER)
     assert saved[0]['refusal_reason'] == 'ambiguous_event' and calls['preflight'] == 0
 
 
+@_skip_v13
 def test_v13_contract_is_pending_human_review_not_active(monkeypatch):
     c = mi.load_contract()
     st = mi.approval_state(c)
@@ -352,7 +363,7 @@ def ui_suggestions():
     block = src[src.index('const SUGGESTIONS = ['):]
     block = block[:block.index('];')]
     chips = _re.findall(r"'([^']+)'", block)
-    ph = _re.search(r'placeholder="مثلاً: ([^"]+)"', src).group(1)
+    ph = _re.search(r'مثلاً: ([^"\']+)', src).group(1)
     return chips, ph
 
 

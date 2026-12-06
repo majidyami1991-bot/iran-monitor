@@ -399,6 +399,14 @@ def login(req: LoginRequest, request: Request):
                 "token": session_token
             }
 
+@router.get('/me')
+def get_me(request: Request):
+    """Validate current session token and return active user profile."""
+    user = get_user_from_token(extract_token(request))
+    if not user:
+        raise HTTPException(status_code=401, detail='نشست کاربری منقضی شده یا معتبر نیست.')
+    return {'authenticated': True, 'user': user}
+
 @router.post('/logout')
 def logout(request: Request):
     """Revoke current session token and record logout activity."""

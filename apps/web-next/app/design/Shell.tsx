@@ -20,6 +20,7 @@ export const NAV_FA: NavItem[] = [
   { label: 'رویدادها', href: '/events' },
   { label: 'موضوعات', href: '/topics' },
   { label: 'منابع', href: '/sources' },
+  { label: 'دستیار هوشمند', href: '/assistant' },
   { label: 'تحلیل', children: [
     { label: 'تحلیل آماری', href: '/analytics', note: 'حجم، زمان انتشار، پوشش موضوعی' },
     { label: 'نقشه', href: '/map', note: 'وضعیت اتصال داده مکانی' },
@@ -50,6 +51,7 @@ export const NAV_EN: NavItem[] = [
   { label: 'Events', href: '/events' },
   { label: 'Topics', href: '/topics' },
   { label: 'Sources', href: '/sources' },
+  { label: 'AI Assistant', href: '/assistant' },
   { label: 'Analytics', children: [
     { label: 'Statistical Analysis', href: '/analytics', note: 'Volume, timeline, topic coverage' },
     { label: 'Geospatial Map', href: '/map', note: 'Geospatial intelligence status' },
@@ -335,12 +337,22 @@ export function Shell({ children, wide = false }: { title?: string; breadcrumb?:
 
   const isEn = contentLang === 'en';
   const isAdmin = user?.username === 'admin';
+  const assistantStatus = useApi<{ enabled: boolean }>(user ? 'assistant/status' : null);
+  const assistantOperational = assistantStatus.data?.enabled === true;
   const rawNav = isEn ? NAV_EN : NAV_FA;
-  const navItems: NavItem[] = rawNav.map((item) =>
-    'children' in item
-      ? { ...item, children: item.children.filter((c) => (c.href !== '/users' && c.href !== '/admin') || isAdmin) }
-      : item
-  );
+  const navItems: NavItem[] = rawNav
+    .filter((item) => !('href' in item && item.href === '/assistant') || assistantOperational)
+    .map((item) =>
+      'children' in item
+        ? {
+            ...item,
+            children: item.children.filter((c) => {
+              if (c.href === '/users' || c.href === '/admin') return isAdmin;
+              return true;
+            }),
+          }
+        : item
+    );
 
   useEffect(() => { setDrawer(false); }, [pathname]);
   useEffect(() => {

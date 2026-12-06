@@ -1,5 +1,6 @@
 'use client';
 import { useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
 import { Shell } from '../design/Shell';
 import { useApi, useNow } from '../design/useApi';
 import { ErrorState, Skeleton, Tag } from '../design/ui';
@@ -100,6 +101,29 @@ interface Ops {
   known_risks: { key: string; severity: string }[];
   alerts: { key: string; severity: string; value: unknown }[];
 }
+
+interface ModelRow {
+  id: string; role: string; tag: string; state: string; available_in_ollama: boolean | null;
+  manifest_digest: string; runner: string | null; ollama_version: string | null; validator_version: string | null;
+}
+interface ModelsStatus {
+  models: ModelRow[];
+  features: { translation: boolean; assistant: boolean; assistant_mode: string | null };
+  ollama_reachable: boolean;
+}
+interface AssistantUsage {
+  inferences: number; translation_inferences: number; assistant_inferences: number; cache_hits: number;
+  input_tokens: number; output_tokens: number; average_latency_ms: number | null;
+  queue_length: number; failed: number; translation_pending: number; translation_failed_jobs: number;
+  model_available: boolean;
+}
+const MODEL_STATE_FA: Record<string, [string, 'ok' | 'warn' | 'uncertain' | 'error' | 'info']> = {
+  approved: ['تأییدشده', 'ok'], proposed: ['پیشنهادشده (در ارزیابی)', 'info'], pending_human_review: ['در انتظار بازبینی انسانی', 'warn'],
+  rejected_quality_gate: ['ردشده در آزمون کیفیت', 'error'], superseded: ['جایگزین‌شده', 'uncertain'], revoked: ['تأیید لغو شد', 'error'], unknown: ['نامشخص', 'uncertain'],
+};
+const MODEL_ROLE_FA: Record<string, string> = {
+  translation: 'ترجمه', assistant: 'دستیار (پاسخ آزاد)', assistant_extractive: 'دستیار (نقل‌قول‌محور)', both: 'ترجمه و دستیار (قدیمی)',
+};
 
 const STATUS_FA: Record<string, string> = {
   translated_auto: 'ترجمه خودکار (بدون ایراد کنترل کیفیت)', qc_warning: 'هشدار کنترل کیفیت', qc_failed: 'رد در کنترل کیفیت',
@@ -555,12 +579,31 @@ export function AdminPanel() {
   const { user } = useAuth();
   const isAdmin = user?.username === 'admin';
   const q = useApi<Ops>(isAdmin ? 'local-ai/ops' : null, [isAdmin]);
+  const modelsQ = useApi<ModelsStatus>(isAdmin ? 'local-ai/models' : null, [isAdmin]);
+  const usageQ = useApi<AssistantUsage>(isAdmin ? 'assistant/usage' : null, [isAdmin]);
   const now = useNow(30000);
   useEffect(() => {
     if (!isAdmin) return;
     const t = setInterval(q.reload, 30000);
     return () => clearInterval(t);
   }, [q.reload, isAdmin]);
+
+  if (!user) {
+    return (
+      <Shell title="پنل مدیریت" breadcrumb="پنل مدیریت">
+        <div className="page-head"><div><h1>پنل مدیریت هوش مصنوعی محلی (3003)</h1></div></div>
+        <div className="panel" style={{ padding: '24px' }}>
+          <strong>نشست کاربری معتبر نیست یا منقضی شده است</strong>
+          <p className="muted" style={{ marginTop: '6px' }}>
+            لطفاً برای دسترسی به پنل مدیریت دوباره وارد حساب کاربری خود شوید.
+          </p>
+          <p style={{ marginTop: '12px' }}>
+            <Link href="/login" className="btn-primary">ورود به سامانه</Link>
+          </p>
+        </div>
+      </Shell>
+    );
+  }
 
   if (!isAdmin) {
     return (
@@ -646,6 +689,45 @@ export function AdminPanel() {
               <Row k="حالت آزمایشگاهی" v={d.models.lab_mode ? 'فعال (فقط 3003)' : 'غیرفعال'} />
             </dl>
             <ul>{d.models.servable.map((m) => <li key={m.id}><bdi>{m.tag}</bdi> — {m.role} — <Tag>{m.state}</Tag></li>)}</ul>
+          </section>
+
+          <section className="panel" aria-labelledby="lm-h" data-testid="as-models">
+            <div className="panel-title"><h3 id="lm-h">وضعیت مدل‌های محلی</h3></div>
+            {modelsQ.error && <p className="muted">وضعیت مدل‌ها دریافت نشد.</p>}
+            {!modelsQ.data && !modelsQ.error && <p className="muted">در حال دریافت…</p>}
+            {modelsQ.data && (
+              <>
+                <p className="as-features">ترجمه: <b>{modelsQ.data.features.translation ? 'فعال' : 'غیرفعال'}</b> · دستیار: <b>{modelsQ.data.features.assistant ? 'فعال' : 'غیرفعال'}</b></p>
+                <ul className="as-model-list">
+                  {modelsQ.data.models.filter((m) => m.role !== 'both').map((m) => {
+                    const [label, tone] = MODEL_STATE_FA[m.state] ?? MODEL_STATE_FA.unknown;
+                    return (
+                      <li key={m.id}>
+                        <div className="as-model-row"><bdi dir="ltr" className="as-model-tag">{m.tag}</bdi><Tag tone={tone}>{label}</Tag></div>
+                        <small className="muted">{MODEL_ROLE_FA[m.role] ?? m.role} · <bdi dir="ltr">{m.manifest_digest}</bdi> · {m.runner ?? '—'}{m.available_in_ollama === false ? ' · در Ollama موجود نیست' : ''}</small>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
+            )}
+          </section>
+
+          <section className="panel" aria-labelledby="lu-h" data-testid="as-usage">
+            <div className="panel-title"><h3 id="lu-h">مصرف مدل محلی</h3><Tag tone="ok">هزینه: ۰ دلار</Tag></div>
+            {usageQ.data ? (
+              <dl className="kv as-usage">
+                <Row k="کل استنتاج‌ها" v={fmt(usageQ.data.inferences)} />
+                <Row k="ترجمه / دستیار" v={`${fmt(usageQ.data.translation_inferences)} / ${fmt(usageQ.data.assistant_inferences)}`} />
+                <Row k="پاسخ از حافظه موقت" v={fmt(usageQ.data.cache_hits)} />
+                <Row k="توکن ورودی / خروجی" v={`${fmt(usageQ.data.input_tokens)} / ${fmt(usageQ.data.output_tokens)}`} />
+                <Row k="میانگین زمان" v={usageQ.data.average_latency_ms != null ? `${fmt(Math.round(usageQ.data.average_latency_ms / 1000))} ثانیه` : '—'} />
+                <Row k="صف" v={fmt(usageQ.data.queue_length)} />
+                <Row k="ترجمه در انتظار / ناموفق" v={`${fmt(usageQ.data.translation_pending)} / ${fmt(usageQ.data.translation_failed_jobs)}`} />
+                <Row k="خطاهای ثبت‌شده" v={fmt(usageQ.data.failed)} />
+                <Row k="دسترس‌پذیری مدل" v={usageQ.data.model_available ? 'در دسترس' : 'خارج از دسترس'} />
+              </dl>
+            ) : <p className="muted">در حال دریافت…</p>}
           </section>
 
           <section className="panel" aria-labelledby="cl-h">

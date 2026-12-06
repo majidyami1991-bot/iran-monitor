@@ -130,6 +130,7 @@ ALTER TABLE sources ADD COLUMN IF NOT EXISTS category text;
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS feed_url text;
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS language text;
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS enabled_for_scheduler boolean NOT NULL DEFAULT false;
+ALTER TABLE sources DROP COLUMN IF EXISTS min_clearance_level;
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS last_attempt_at timestamptz;
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS last_success_at timestamptz;
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS last_http_status integer;
