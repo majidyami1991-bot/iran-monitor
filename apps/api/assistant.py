@@ -66,7 +66,7 @@ def enabled():
 
 def allowed_origins():
     return [o.strip() for o in (os.getenv('ASSISTANT_ALLOWED_ORIGINS') or
-                                'http://127.0.0.1:3000,http://localhost:3000,http://127.0.0.1:3003,http://localhost:3003').split(',') if o.strip()]
+                                'http://127.0.0.1:3000,http://localhost:3000,http://127.0.0.1:3003,http://localhost:3003,https://dmonitor.felfel.fun').split(',') if o.strip()]
 
 
 def retention_days():

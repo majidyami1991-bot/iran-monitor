@@ -40,6 +40,7 @@ services:
       AI_PROVIDER: disabled
       COLLECTOR_METADATA_DIR: /app/sources
       COLLECTOR_STATE_DIR: /state
+      ASSISTANT_ALLOWED_ORIGINS: ${ASSISTANT_ALLOWED_ORIGINS:-http://127.0.0.1:3000,http://localhost:3000,http://127.0.0.1:3003,http://localhost:3003,https://dmonitor.felfel.fun}
     volumes:
       - collector_state:/state:ro
     ports:
