@@ -16,7 +16,7 @@ try:
             cols={r[0] for r in c.execute("SELECT column_name FROM information_schema.columns WHERE table_schema=%s AND table_name='sources'",(schema,)).fetchall()}
             assert {'display_name','feed_url','last_success_at','health_status'}<=cols
             news_cols={r[0] for r in c.execute("SELECT column_name FROM information_schema.columns WHERE table_schema=%s AND table_name='news_items'",(schema,)).fetchall()}
-            assert {'summary_raw','summary_text','summary_source','summary_available','content_language','fetched_at'}<=news_cols
+            assert {'summary','summary_source','summary_available','content_language','fetched_at'}<=news_cols
             assert c.execute("SELECT to_regclass(%s)",(schema+'.collection_runs',)).fetchone()[0]
             raise RollbackProbe()
 except RollbackProbe:pass

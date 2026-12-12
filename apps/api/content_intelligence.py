@@ -49,6 +49,8 @@ def _run_validated(gateway, task_type, text, validator, *, prompt_version=None, 
         'tokens_in': result.tokens_in, 'tokens_out': result.tokens_out,
         'estimated_cost_usd': result.estimated_cost_usd, 'cache_hit': result.cache_hit,
         'error': result.error, 'validation': None,
+        'response_model': getattr(result, 'response_model', None),
+        'reported_cost_usd': getattr(result, 'reported_cost_usd', None),
     }
     if result.status in ('available', 'cached') and out['text'] is not None:
         validation = validator(text, out['text'], **(validator_kwargs or {}))
@@ -59,9 +61,104 @@ def _run_validated(gateway, task_type, text, validator, *, prompt_version=None, 
     return out
 
 
+def _chunk_text(text, max_chars=900):
+    """Split long text on paragraph/sentence boundaries so each chunk fits comfortably within num_predict."""
+    raw = (text or '').strip()
+    if len(raw) <= max_chars:
+        return [raw] if raw else []
+    chunks = []
+    current = []
+    cur_len = 0
+    for para in [p.strip() for p in raw.split('\n\n') if p.strip()]:
+        if len(para) <= max_chars:
+            if cur_len + len(para) + (2 if current else 0) > max_chars and current:
+                chunks.append('\n\n'.join(current))
+                current, cur_len = [para], len(para)
+            else:
+                current.append(para)
+                cur_len += len(para) + (2 if len(current) > 1 else 0)
+        else:
+            if current:
+                chunks.append('\n\n'.join(current))
+                current, cur_len = [], 0
+            # Split oversized paragraph on sentence boundaries
+            sents = [s.strip() for s in para.replace('. ', '.\n').split('\n') if s.strip()]
+            buf, blen = [], 0
+            for s in sents:
+                if blen + len(s) + (1 if buf else 0) > max_chars and buf:
+                    chunks.append(' '.join(buf))
+                    buf, blen = [s], len(s)
+                else:
+                    buf.append(s)
+                    blen += len(s) + (1 if len(buf) > 1 else 0)
+            if buf:
+                chunks.append(' '.join(buf))
+    if current:
+        chunks.append('\n\n'.join(current))
+    return chunks
+
+
 def translate_to_persian(text, *, gateway):
-    """task=translation_en_to_fa (ai_gateway task_type: 'translation')."""
-    return _run_validated(gateway, 'translation', text, cv.validate_translation)
+    """task=translation_en_to_fa (ai_gateway task_type: 'translation').
+    Long texts (>1000 chars) are chunked on paragraph/sentence boundaries; if any
+    chunk fails or truncates, the whole translation fails closed."""
+    chunks = _chunk_text(text, max_chars=900)
+    if len(chunks) <= 1:
+        return _run_validated(gateway, 'translation', text, cv.validate_translation)
+
+    translated_parts = []
+    total_latency = 0
+    total_in = 0
+    total_out = 0
+    total_cost = 0.0
+    last_res = None
+    for ch in chunks:
+        res = gateway.run(gw.GatewayRequest('translation', ch))
+        last_res = res
+        total_latency += res.latency_ms or 0
+        total_in += res.tokens_in or 0
+        total_out += res.tokens_out or 0
+        total_cost += float(res.estimated_cost_usd or 0.0)
+        if res.status not in ('available', 'cached') or not res.payload:
+            return {
+                'status': res.status if res.status != 'available' else 'error',
+                'text': None,
+                'provider': res.provider, 'model': res.model,
+                'prompt_version': res.prompt_version, 'content_hash': gw.content_hash('translation', text, res.prompt_version),
+                'latency_ms': total_latency, 'tokens_in': total_in, 'tokens_out': total_out,
+                'estimated_cost_usd': total_cost, 'cache_hit': False,
+                'error': res.error or 'chunk_translation_failed',
+                'validation': None,
+            }
+        part = (res.payload.get('text') or '').strip()
+        if not part:
+            return {
+                'status': 'error', 'text': None,
+                'provider': res.provider, 'model': res.model,
+                'prompt_version': res.prompt_version, 'content_hash': gw.content_hash('translation', text, res.prompt_version),
+                'latency_ms': total_latency, 'tokens_in': total_in, 'tokens_out': total_out,
+                'estimated_cost_usd': total_cost, 'cache_hit': False,
+                'error': 'empty_chunk_translation', 'validation': None,
+            }
+        translated_parts.append(part)
+
+    combined = '\n\n'.join(translated_parts)
+    validation = cv.validate_translation(text, combined)
+    return {
+        'status': 'available',
+        'text': combined,
+        'provider': last_res.provider,
+        'model': last_res.model,
+        'prompt_version': last_res.prompt_version,
+        'content_hash': gw.content_hash('translation', text, last_res.prompt_version),
+        'latency_ms': total_latency,
+        'tokens_in': total_in,
+        'tokens_out': total_out,
+        'estimated_cost_usd': total_cost,
+        'cache_hit': False,
+        'error': None,
+        'validation': validation.to_dict(),
+    }
 
 
 def summarize_news(text, *, gateway):

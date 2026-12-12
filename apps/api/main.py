@@ -1,11 +1,74 @@
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, HTTPException
 from fastapi.responses import HTMLResponse
 import os, psycopg, re
 from datetime import date
 from collections import Counter
-app=FastAPI(title='Iran Monitor News API',version='0.3.0'); DSN=os.environ['DATABASE_URL']
+app=FastAPI(title='Defence Monitor News API',version='0.3.0'); DSN=os.environ['DATABASE_URL']
 from ops import register_ops
 register_ops(app)
+from experience import register_experience
+register_experience(app)
+from social import register_social
+register_social(app)
+from media_api import register_media
+register_media(app)
+from assistant import register_assistant
+register_assistant(app)
+from lab_ops import register_lab_ops
+register_lab_ops(app)
+from auth import register_auth
+register_auth(app)
+import local_ai as _local_ai
+from fastapi import Request as _Request
+from fastapi.responses import JSONResponse as _JSONResponse
+_AI_POST = re.compile(r'^/api/v1/(assistant/query|news/[^/]+/translation/request|social/posts/[^/]+/(ai|translation/enqueue)|social/translations/run-batch)$')
+
+
+@app.middleware('http')
+async def _local_ai_switch(request: _Request, call_next):
+    """While LOCAL_AI_DISABLED_REASON is set every AI-triggering request is refused
+    with 503 here, before any handler runs (no queue row, no model call)."""
+    if request.method == 'POST' and _AI_POST.match(request.url.path):
+        off = _local_ai.disabled_state()
+        if off:
+            return _JSONResponse({'detail': off}, status_code=503)
+    return await call_next(request)
+
+
+import time as _time
+from fastapi.responses import Response as _Response
+# Short-lived response cache for the heavy read-only list/statistics endpoints. Each one runs the feed query
+# (importance, media and event joins over every item) about twice per call (~130-160 ms); the data only changes
+# when NewsSync runs (every 15 min) or a translation is written, so 15 s of staleness is not visible.
+_CACHE_TTL = float(os.getenv('API_RESPONSE_CACHE_SECONDS', '15') or 0)
+_CACHED = re.compile(r'^/api/v1/(feed|breaking|notifications|activity|topics|source-profiles|news|social/stats)$')
+_RCACHE: dict = {}
+
+
+@app.middleware('http')
+async def _short_cache(request: _Request, call_next):
+    if request.method != 'GET' or _CACHE_TTL <= 0 or not _CACHED.match(request.url.path):
+        return await call_next(request)
+    key = request.url.path + '?' + request.url.query
+    hit = _RCACHE.get(key)
+    if hit and _time.monotonic() - hit[0] < _CACHE_TTL:
+        return _Response(hit[1], status_code=200, media_type='application/json', headers={'x-cache': 'hit'})
+    resp = await call_next(request)
+    if resp.status_code != 200 or 'json' not in resp.headers.get('content-type', ''):
+        return resp
+    body = b''.join([chunk async for chunk in resp.body_iterator])
+    if len(body) <= 2_000_000:
+        if len(_RCACHE) > 512:
+            _RCACHE.clear()
+        _RCACHE[key] = (_time.monotonic(), body)
+    return _Response(body, status_code=200, media_type='application/json', headers={'x-cache': 'miss'})
+
+
+@app.get('/api/v1/local-ai/state')
+def local_ai_state():
+    off = _local_ai.disabled_state()
+    return {'state': off['state'] if off else 'enabled', 'message_fa': off and off['message_fa'],
+            'translation_enabled': not off, 'assistant_enabled': not off, 'ollama_contacted': False}
 def q(sql,args=()):
  with psycopg.connect(DSN) as c:
   with c.cursor() as cur:
@@ -14,7 +77,7 @@ def count(t): return q(f'select count(*)::int n from {t}')[0]['n']
 @app.get('/api/v1/health')
 def health(): return {'status':'ok','items':count('news_items'),'database':'ready'}
 @app.get('/api/v1/meta')
-def meta(): return {'name':'Iran Monitor','version':'0.2.0','item_count':count('news_items')}
+def meta(): return {'name':'Defence Monitor','version':'0.2.0','item_count':count('news_items')}
 @app.get('/api/v1/items')
 def items(search:str|None=None,source_id:str|None=None,source_type:str|None=None,date_from:str|None=None,date_to:str|None=None,provenance:str|None=None,sort:str='newest',page:int=1,page_size:int=20):
  for value in (date_from,date_to):
@@ -64,18 +127,10 @@ def stats_sources(): return {'sources':q('select s.name,count(n.item_id)::int co
 @app.get('/api/v1/stats/provenance')
 def stats_provenance(): return {'provenance':q('select coalesce(provenance_status,\'UNKNOWN\') status,count(*)::int count from news_items group by 1 order by 1')}
 
-from fastapi import HTTPException
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
-from pathlib import Path
-import mimetypes
-mimetypes.add_type('font/woff2','.woff2')
-WEB=Path(__file__).parent/'web'
-app.mount('/assets', StaticFiles(directory=WEB), name='assets')
 @app.get('/api/v1/sources/{source_id}')
 def source_detail(source_id: str):
  rows=q("select s.source_id,s.name,s.hostname,s.canonical_url,s.source_type,s.collection_tier,s.enabled,count(n.item_id)::int item_count,min(n.published_at) first,max(n.published_at) latest from sources s left join news_items n on n.source_id=s.source_id where s.source_id=%s group by s.id",(source_id,))
- if not rows: raise HTTPException(404,'???? ???? ???')
+ if not rows: raise HTTPException(404,'منبع یافت نشد')
  r=rows[0]
  r['timeline']=q("select date_trunc('day',published_at at time zone 'UTC') bucket,count(*)::int count from news_items where source_id=%s and published_at is not null group by 1 order by 1 limit 90",(source_id,))
  r['provenance']=q("select provenance_status status,count(*)::int count from news_items where source_id=%s group by 1 order by 1",(source_id,))
@@ -83,17 +138,7 @@ def source_detail(source_id: str):
 @app.get('/api/v1/stats/import')
 def latest_import():
  return {'latest':next(iter(q('select completed_at,status,input_item_count,inserted_count from import_runs order by started_at desc limit 1')),None)}
-@app.get('/news/{item_id}')
-def news_detail_page(item_id: str):
- return FileResponse(WEB/'index.html',status_code=200 if q('select 1 from news_items where item_id=%s',(item_id,)) else 404)
-@app.get('/sources/{source_id}')
-def source_detail_page(source_id: str):
- return FileResponse(WEB/'index.html',status_code=200 if q('select 1 from sources where source_id=%s',(source_id,)) else 404)
 @app.get('/')
-@app.get('/news')
-@app.get('/sources')
-@app.get('/analytics')
-@app.get('/about')
-def dashboard(): return FileResponse(WEB/'index.html')
-@app.get('/{path:path}')
-def missing_page(path: str): return FileResponse(WEB/'index.html',status_code=404)
+def api_root():
+ return {'service':'Iran Monitor API','status':'healthy','version':'1.2.0','docs':'/docs'}
+
